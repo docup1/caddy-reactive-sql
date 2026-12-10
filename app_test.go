@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/docup1/caddy-reactive-sql/internal/database"
+	"github.com/docup1/caddy-reactive-sql/internal/model"
 )
 
 func TestAppValidateConnectionLimits(t *testing.T) {
@@ -25,6 +27,36 @@ func TestAppValidateConnectionLimits(t *testing.T) {
 				t.Fatalf("Validate() error=%v wantErr=%v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestAppValidateNamedDatabasesAndModels(t *testing.T) {
+	app := App{
+		Databases: map[string]database.Config{
+			"local":   {Driver: "sqlite", DSN: ":memory:"},
+			"primary": {Driver: "postgres", DSN: "postgres://user:pass@localhost/db"},
+		},
+		Models: map[string]model.Model{
+			"project": {Fields: []model.Field{{Name: "id", Type: "uuid", Required: true}}},
+		},
+	}
+	if err := app.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if app.Databases["local"].MaxConnections != 1 || app.Databases["primary"].MaxConnections != 30 || app.Models["project"].Name != "project" {
+		t.Fatalf("named definitions were not normalized: %+v %+v", app.Databases, app.Models)
+	}
+}
+
+func TestAppValidateRejectsBadNamedDefinition(t *testing.T) {
+	for _, app := range []App{
+		{Databases: map[string]database.Config{"broken": {Driver: "mysql", DSN: "mysql://localhost/db"}}},
+		{Databases: map[string]database.Config{"local": {Driver: "sqlite", DSN: ":memory:", MaxConnections: 2}}},
+		{Models: map[string]model.Model{"bad": {Fields: []model.Field{{Name: "id", Type: "uuid", Required: true}}}}},
+	} {
+		if err := app.Validate(); err == nil {
+			t.Fatalf("expected invalid app configuration: %+v", app)
+		}
 	}
 }
 

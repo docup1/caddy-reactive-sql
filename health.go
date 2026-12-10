@@ -57,13 +57,13 @@ func (h *HealthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ cadd
 		}
 		return nil
 	}
-	if h.app == nil || !h.app.isReady() || h.app.pool == nil {
+	if h.app == nil || !h.app.isReady() {
 		writeJSONError(w, http.StatusServiceUnavailable, "database_unavailable", requestID(r))
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
-	if err := h.app.pool.Ping(ctx); err != nil {
+	if err := h.app.ping(ctx); err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "database_unavailable", requestID(r))
 		return nil
 	}

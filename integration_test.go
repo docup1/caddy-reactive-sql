@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/docup1/caddy-reactive-sql/internal/database"
 	"github.com/docup1/caddy-reactive-sql/internal/registry"
 	"github.com/docup1/caddy-reactive-sql/internal/transaction"
 	"github.com/google/uuid"
@@ -40,6 +41,30 @@ func integrationApp(t *testing.T) (*App, *pgxpool.Pool) {
 	processGenerations.Register(app.scheduler)
 	t.Cleanup(func() { processGenerations.Unregister(app.scheduler); app.scheduler.Stop(); pool.Close() })
 	return app, pool
+}
+
+func TestNamedParameterAdapterPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run PostgreSQL adapter integration tests")
+	}
+	db, err := database.Open(context.Background(), database.Config{Name: "primary", Driver: "postgres", DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	query, args, err := database.RewriteNamedParameters(`SELECT :id::int8 AS id, :text AS value`, "postgres", map[string]any{"id": int64(7), "text": `x'); DROP TABLE items; --`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	var value string
+	if err := db.QueryRowContext(context.Background(), query, args...).Scan(&id, &value); err != nil {
+		t.Fatal(err)
+	}
+	if id != 7 || value != `x'); DROP TABLE items; --` {
+		t.Fatalf("query returned (%d, %q)", id, value)
+	}
 }
 func integrationTable(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
