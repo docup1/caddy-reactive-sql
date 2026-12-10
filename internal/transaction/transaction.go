@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"sync/atomic"
 	"time"
 
 	"github.com/docup1/caddy-reactive-sql/internal/result"
@@ -15,6 +16,9 @@ import (
 )
 
 var ErrCommitUnknown = errors.New("commit outcome unknown")
+var retriesTotal atomic.Uint64
+
+func RetryCount() uint64 { return retriesTotal.Load() }
 
 type Options struct {
 	Isolation string
@@ -43,15 +47,19 @@ func Execute(ctx context.Context, pool *pgxpool.Pool, opts Options, query string
 	default:
 		return nil, errors.New("invalid isolation")
 	}
+	txOptions := pgx.TxOptions{IsoLevel: level, AccessMode: accessMode(opts.ReadOnly)}
+	return executeWithRetries(ctx, opts.Retries, func() ([]byte, error) {
+		return executeOnce(ctx, pool, txOptions, query, args, shape)
+	})
+}
+
+func executeWithRetries(ctx context.Context, retries int, execute func() ([]byte, error)) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
-		data, err := executeOnce(ctx, pool, pgx.TxOptions{IsoLevel: level, AccessMode: accessMode(opts.ReadOnly)}, query, args, shape)
-		if err == nil {
-			return data, nil
+		data, err := execute()
+		if err == nil || !retryableTransactionError(err) || attempt >= retries {
+			return data, err
 		}
-		var pgerr *pgconn.PgError
-		if errors.Is(err, ErrCommitUnknown) || !errors.As(err, &pgerr) || (pgerr.Code != "40001" && pgerr.Code != "40P01") || attempt >= opts.Retries {
-			return nil, err
-		}
+		retriesTotal.Add(1)
 		delay := time.Duration(10*(1<<attempt)+rand.Intn(10)) * time.Millisecond
 		select {
 		case <-time.After(delay):
@@ -59,6 +67,14 @@ func Execute(ctx context.Context, pool *pgxpool.Pool, opts Options, query string
 			return nil, ctx.Err()
 		}
 	}
+}
+
+func retryableTransactionError(err error) bool {
+	if errors.Is(err, ErrCommitUnknown) {
+		return false
+	}
+	var pgerr *pgconn.PgError
+	return errors.As(err, &pgerr) && (pgerr.Code == "40001" || pgerr.Code == "40P01")
 }
 func accessMode(readOnly bool) pgx.TxAccessMode {
 	if readOnly {

@@ -27,12 +27,20 @@ func Resolve(r *http.Request, specs []Param, placeholder Placeholder) ([]any, er
 	var body map[string]any
 	for _, p := range specs {
 		if strings.HasPrefix(p.Source, "body.") {
+			if r.Body == nil || r.Body == http.NoBody {
+				body = make(map[string]any)
+				break
+			}
 			data, err := io.ReadAll(io.LimitReader(r.Body, 1048577))
 			if err != nil {
 				return nil, err
 			}
 			if len(data) > 1048576 {
 				return nil, ErrBodyTooLarge
+			}
+			if len(data) == 0 && (r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0) {
+				body = make(map[string]any)
+				break
 			}
 			dec := json.NewDecoder(strings.NewReader(string(data)))
 			dec.UseNumber()
@@ -110,6 +118,11 @@ func convert(raw any, typ string) (any, error) {
 		data, e := json.Marshal(raw)
 		return json.RawMessage(data), e
 	}
+	if typ == "timestamptz" {
+		if value, ok := raw.(time.Time); ok {
+			return value, nil
+		}
+	}
 	var s string
 	switch v := raw.(type) {
 	case string:
@@ -118,6 +131,30 @@ func convert(raw any, typ string) (any, error) {
 		s = string(v)
 	case bool:
 		s = strconv.FormatBool(v)
+	case int:
+		s = strconv.Itoa(v)
+	case int8:
+		s = strconv.FormatInt(int64(v), 10)
+	case int16:
+		s = strconv.FormatInt(int64(v), 10)
+	case int32:
+		s = strconv.FormatInt(int64(v), 10)
+	case int64:
+		s = strconv.FormatInt(v, 10)
+	case uint:
+		s = strconv.FormatUint(uint64(v), 10)
+	case uint8:
+		s = strconv.FormatUint(uint64(v), 10)
+	case uint16:
+		s = strconv.FormatUint(uint64(v), 10)
+	case uint32:
+		s = strconv.FormatUint(uint64(v), 10)
+	case uint64:
+		s = strconv.FormatUint(v, 10)
+	case float32:
+		s = strconv.FormatFloat(float64(v), 'g', -1, 32)
+	case float64:
+		s = strconv.FormatFloat(v, 'g', -1, 64)
 	default:
 		return nil, errors.New("invalid type")
 	}

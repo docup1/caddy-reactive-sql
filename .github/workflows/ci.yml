@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: reactive_sql_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: reactive-sql-test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d reactive_sql_test"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://postgres:reactive-sql-test@127.0.0.1:5432/reactive_sql_test?sslmode=disable
+      DATABASE_URL: postgres://postgres:reactive-sql-test@127.0.0.1:5432/reactive_sql_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.0'
+          cache: true
+      - name: Check formatting
+        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
+      - name: Vet
+        run: go vet ./...
+      - name: Unit and PostgreSQL integration tests
+        run: go test -race -count=1 ./...
+      - name: Build Caddy with this module
+        run: |
+          go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+          "$(go env GOPATH)/bin/xcaddy" build v2.10.2 --with github.com/docup1/caddy-reactive-sql=.
+      - name: Adapt and validate example configuration
+        run: |
+          ./caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty > caddy.json
+          ./caddy validate --config caddy.json
+          ./caddy validate --config examples/Caddyfile --adapter caddyfile
+      - name: Reject unknown SSE trigger
+        shell: bash
+        run: |
+          cat >invalid-trigger.Caddyfile <<'EOF'
+          {
+            admin off
+            postgres {
+              dsn {$DATABASE_URL}
+            }
+          }
+          :8081 {
+            route {
+              @write path /write
+              handle @write {
+                sql {
+                  query "SELECT 1"
+                  trigger /missing
+                }
+              }
+              @events path /events
+              handle @events {
+                sql_sse {
+                  query "SELECT 1"
+                }
+              }
+            }
+          }
+          EOF
+          if ./caddy run --config invalid-trigger.Caddyfile --adapter caddyfile >invalid-trigger.log 2>&1; then
+            echo 'Caddy accepted an unknown SSE trigger'
+            exit 1
+          fi
+          grep -q 'does not resolve to an SSE endpoint' invalid-trigger.log
+      - name: Start Caddy and check SQL and SSE
+        shell: bash
+        run: |
+          go run ./examples/migrate
+          ./caddy run --config examples/Caddyfile --adapter caddyfile >caddy.log 2>&1 &
+          caddy_pid=$!
+          cleanup() { kill "$caddy_pid" 2>/dev/null || true; wait "$caddy_pid" 2>/dev/null || true; }
+          trap cleanup EXIT
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8080/health/ready >/dev/null; then break; fi
+            sleep 0.5
+          done
+          if ! curl -fsS http://127.0.0.1:8080/health/ready; then
+            cat caddy.log
+            exit 1
+          fi
+          curl -fsS -X POST http://127.0.0.1:8080/api/counter -H 'content-type: application/json' --data '{"amount":2}'
+          curl -fsS http://127.0.0.1:8080/api/counter | grep -q '"value":"2"'
+          curl -fsS http://127.0.0.1:8080/metrics | grep -q 'caddy_reactive_sql_http_requests_total'
+          if curl -fsS -N --max-time 2 http://127.0.0.1:8080/api/counter/stream >stream.log; then
+            :
+          else
+            curl_status=$?
+            test "$curl_status" -eq 28
+          fi
+          grep -q '"value":"2"' stream.log

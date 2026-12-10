@@ -1,0 +1,80 @@
+{
+	admin off
+	postgres {
+		dsn {$DATABASE_URL}
+		max_connections 30
+		min_connections 2
+		connect_timeout 5s
+	}
+}
+
+:8080 {
+	route {
+		@increment {
+			method POST
+			path /api/counter
+		}
+		handle @increment {
+			sql {
+				query "SELECT api.increment_counter($1)"
+				param body.amount int64
+				result scalar
+				status 200
+				trigger /api/counter/stream
+				transaction {
+					timeout 5s
+					retries 2
+				}
+			}
+		}
+
+		@list {
+			method GET
+			path /api/counter
+		}
+		handle @list {
+			sql {
+				query "SELECT value FROM api.get_counter() ORDER BY value"
+				result rows
+				transaction {
+					read_only true
+				}
+			}
+		}
+
+		@stream {
+			method GET
+			path /api/counter/stream
+		}
+		handle @stream {
+			sql_sse {
+				query "SELECT value FROM api.get_counter() ORDER BY value"
+				scope shared
+				heartbeat 15s
+				debounce 100ms
+				max_duration 5m
+			}
+		}
+
+		@ready path /health/ready
+		handle @ready {
+			sql_health {
+				check readiness
+			}
+		}
+
+		@live path /health/live
+		handle @live {
+			sql_health {
+				check liveness
+			}
+		}
+
+		@metrics path /metrics
+		handle @metrics {
+			metrics
+		}
+
+		respond 404
+	}
+}

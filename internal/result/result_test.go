@@ -37,3 +37,16 @@ func TestResultShapes(t *testing.T) {
 		t.Fatalf("got %s %v", got, err)
 	}
 }
+
+func TestResultLimits(t *testing.T) {
+	if _, err := Encode([]Column{{Name: "value"}}, [][]any{{strings.Repeat("x", 4*1024*1024+1)}}, "rows"); err != ErrLimit {
+		t.Fatalf("oversized result error=%v want ErrLimit", err)
+	}
+	rows := make([][]any, 10001)
+	for i := range rows {
+		rows[i] = []any{i}
+	}
+	if _, err := Encode([]Column{{Name: "value"}}, rows, "rows"); err != ErrLimit {
+		t.Fatalf("too many rows error=%v want ErrLimit", err)
+	}
+}
