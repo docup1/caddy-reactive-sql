@@ -96,9 +96,11 @@ jobs:
             cat caddy.log
             exit 1
           fi
-          curl -fsS -X POST http://127.0.0.1:8080/api/counter -H 'content-type: application/json' --data '{"amount":2}'
-          curl -fsS http://127.0.0.1:8080/api/counter | grep -q '"value":"2"'
-          curl -fsS http://127.0.0.1:8080/metrics | grep -q 'caddy_reactive_sql_http_requests_total'
+          curl -fsS -X POST http://127.0.0.1:8080/api/counter -H 'content-type: application/json' --data '{"amount":2}' >mutation.json
+          curl -fsS http://127.0.0.1:8080/api/counter >counter.json
+          grep -q '"value":"2"' counter.json
+          curl -fsS http://127.0.0.1:8080/metrics >metrics.txt
+          grep -q 'caddy_reactive_sql_http_requests_total' metrics.txt
           if curl -fsS -N --max-time 2 http://127.0.0.1:8080/api/counter/stream >stream.log; then
             :
           else
