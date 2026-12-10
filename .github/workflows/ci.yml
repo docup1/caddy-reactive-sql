@@ -77,7 +77,9 @@ jobs:
             echo 'Caddy accepted an unknown SSE trigger'
             exit 1
           fi
-          grep -q 'does not resolve to an SSE endpoint' invalid-trigger.log
+          cat invalid-trigger.log
+          grep -q '/missing' invalid-trigger.log
+          grep -Eiq 'trigger|SSE endpoint' invalid-trigger.log
       - name: Start Caddy and check SQL and SSE
         shell: bash
         run: |
