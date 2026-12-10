@@ -61,10 +61,22 @@ func matcherTargets(route caddyhttp.Route) (hosts, paths []string) {
 			switch m := matcher.(type) {
 			case caddyhttp.MatchHost:
 				hosts = append(hosts, []string(m)...)
+			case *caddyhttp.MatchHost:
+				if m != nil {
+					hosts = append(hosts, []string(*m)...)
+				}
 			case caddyhttp.MatchPath:
 				for _, path := range []string(m) {
 					if config.StaticPath(path) {
 						paths = append(paths, path)
+					}
+				}
+			case *caddyhttp.MatchPath:
+				if m != nil {
+					for _, path := range []string(*m) {
+						if config.StaticPath(path) {
+							paths = append(paths, path)
+						}
 					}
 				}
 			}
