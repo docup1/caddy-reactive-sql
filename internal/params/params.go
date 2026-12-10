@@ -60,7 +60,7 @@ func Resolve(r *http.Request, specs []Param, placeholder Placeholder) ([]any, er
 		var ok bool
 		switch {
 		case strings.HasPrefix(p.Source, "body."):
-			raw, ok = body[strings.TrimPrefix(p.Source, "body.")]
+			raw, ok = nestedBodyValue(body, strings.TrimPrefix(p.Source, "body."))
 		case strings.HasPrefix(p.Source, "query."):
 			vals := r.URL.Query()[strings.TrimPrefix(p.Source, "query.")]
 			if len(vals) > 1 {
@@ -105,6 +105,21 @@ func Resolve(r *http.Request, specs []Param, placeholder Placeholder) ([]any, er
 		result = append(result, value)
 	}
 	return result, nil
+}
+
+func nestedBodyValue(body map[string]any, path string) (any, bool) {
+	var current any = body
+	for _, key := range strings.Split(path, ".") {
+		object, ok := current.(map[string]any)
+		if !ok || key == "" {
+			return nil, false
+		}
+		current, ok = object[key]
+		if !ok {
+			return nil, false
+		}
+	}
+	return current, true
 }
 
 func convert(raw any, typ string) (any, error) {

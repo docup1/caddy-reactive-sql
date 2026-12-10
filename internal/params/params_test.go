@@ -8,6 +8,17 @@ import (
 	"testing"
 )
 
+func TestResolveNestedBodyAndQueryParameters(t *testing.T) {
+	r := httptest.NewRequest("POST", "/?page=12", strings.NewReader(`{"project":{"name":"Alpha"}}`))
+	got, err := Resolve(r, []Param{{Source: "body.project.name", Type: "text"}, {Source: "query.page", Type: "int64"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "Alpha" || got[1] != int64(12) {
+		t.Fatalf("got %#v", got)
+	}
+}
+
 func TestResolveQueryRejectsAmbiguousValues(t *testing.T) {
 	r := httptest.NewRequest("GET", "/?id=1&id=2", nil)
 	_, err := Resolve(r, []Param{{Source: "query.id", Type: "int64"}}, nil)
