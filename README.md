@@ -155,6 +155,23 @@ Every module has a JSON representation. Generate the canonical JSON for the inst
 
 The resulting `apps.reactive_sql` object contains named databases, models, resources, and cache stores. HTTP modules use IDs `http.handlers.sql_input`, `http.handlers.sql_query`, `http.handlers.sql_transaction`, `http.handlers.sql_sse`, `http.handlers.sql_cache`, and `http.handlers.sql_health`. `caddy validate` provisions and validates the adapted JSON without starting the Caddy servers.
 
+## AI agent skill
+
+This repository includes a portable [Agent Skill](skills/reactive-sql-gateway/SKILL.md) for building Caddy systems with the plugin. It teaches agents to use the verified PostgreSQL and SQLite configurations, bind SQL values safely, and rely on Caddy for HTTP routing and responses.
+
+Each successful push to `main` publishes a version-matched Skill ZIP alongside the Linux Caddy binaries in the [GitHub Releases](https://github.com/docup1/caddy-reactive-sql/releases) page. Choose the release for the plugin commit you deploy, download `reactive-sql-gateway-skill_sha-<full-commit-SHA>.zip`, and verify it with that release's `SHA256SUMS`. Extract the `reactive-sql-gateway` folder into the skill directory supported by your AI agent. The archive's `references/release-pin.md` records the exact plugin commit, Caddy version, and Go module version.
+
+To validate Skill changes locally, install the pinned Agent Skills validator and run `make skill-test`:
+
+```sh
+python3 -m venv .venv-skills
+. .venv-skills/bin/activate
+python -m pip install "git+https://github.com/agentskills/agentskills.git@83021e2be457a9b6679148719c1f6074f0ad975e#subdirectory=skills-ref"
+make skill-test
+```
+
+`make test` runs the Skill checks together with the Go tests, vet, and PostgreSQL Caddy smoke test before a release can be published.
+
 ## Verification
 
 All Go test files are kept under the top-level `tests/` directory. The
@@ -172,4 +189,4 @@ SQLite unit and handler integration tests run without Docker. PostgreSQL adapter
 
 ## CI and releases
 
-GitHub Actions runs formatting checks and `make test` on pushes and pull requests. Every push to `main` publishes a release after that test job succeeds. Each release is tagged `sha-<full commit SHA>` and includes Caddy binaries built with this plugin for Linux amd64 and arm64, build information, and `SHA256SUMS`.
+GitHub Actions runs formatting checks, Agent Skill validation, and `make test` on pushes and pull requests. Every push to `main` publishes a release after that test job succeeds. Each release is tagged `sha-<full commit SHA>` and includes Caddy binaries built with this plugin for Linux amd64 and arm64, the matching Agent Skill ZIP, build information, and `SHA256SUMS` covering every downloadable archive.
