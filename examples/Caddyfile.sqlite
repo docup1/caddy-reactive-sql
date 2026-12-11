@@ -111,6 +111,7 @@
 				result rows
 				model project_row
 			}
+			# Example: use SQL row_count in CEL and keep empty collection responses as arrays.
 			@list_empty expression `{http.vars.sql.list.row_count} == 0`
 			handle @list_empty {
 				header Content-Type application/json
