@@ -130,6 +130,10 @@ The resulting `apps.reactive_sql` object contains named databases, models, resou
 
 ## Verification
 
+All Go test files are kept under the top-level `tests/` directory. The
+`tests/reactivesql/` suite provisions the plugin through Caddy's public module
+lifecycle; package-level tests live under matching `tests/internal/` paths.
+
 ```sh
 docker compose up -d --wait
 export TEST_DATABASE_URL='postgres://postgres:reactive-sql-test@127.0.0.1:54329/reactive_sql_test?sslmode=disable'

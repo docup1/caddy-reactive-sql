@@ -5,13 +5,14 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/docup1/caddy-reactive-sql/internal/executor"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestRunSQLWithRetriesRepeatsOnlyKnownAborts(t *testing.T) {
 	ctx := context.Background()
 	attempts, resets, retries := 0, 0, 0
-	err := runSQLWithRetries(ctx, 2, func() error {
+	err := executor.RunWithRetries(ctx, 2, func() error {
 		attempts++
 		if attempts < 3 {
 			return &pgconn.PgError{Code: "40001"}
@@ -26,7 +27,7 @@ func TestRunSQLWithRetriesRepeatsOnlyKnownAborts(t *testing.T) {
 func TestRunSQLWithRetriesStopsOnUnknownErrors(t *testing.T) {
 	attempts := 0
 	want := errors.New("connection lost")
-	err := runSQLWithRetries(context.Background(), 5, func() error {
+	err := executor.RunWithRetries(context.Background(), 5, func() error {
 		attempts++
 		return want
 	}, nil, nil)
@@ -38,7 +39,7 @@ func TestRunSQLWithRetriesStopsOnUnknownErrors(t *testing.T) {
 func TestRunSQLWithRetriesHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
-	err := runSQLWithRetries(ctx, 3, func() error {
+	err := executor.RunWithRetries(ctx, 3, func() error {
 		calls++
 		cancel()
 		return &pgconn.PgError{Code: "40001"}

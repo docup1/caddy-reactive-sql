@@ -1,7 +1,6 @@
 package reactivesql
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -10,42 +9,30 @@ import (
 	"testing"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
-	"github.com/docup1/caddy-reactive-sql/internal/database"
 )
 
-func transactionTestHandler(t *testing.T, status int) (*SQLTransactionHandler, *sql.DB) {
+func transactionTestHandler(t *testing.T, status int, routeErr error) (*SQLTransactionHandler, *sql.DB) {
 	t.Helper()
-	db, err := database.Open(context.Background(), database.Config{Name: "local", Driver: "sqlite", DSN: ":memory:"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ctx, db := testSQLiteApp(t)
 	if _, err := db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	app := &App{databases: map[string]*sql.DB{"local": db}, Databases: map[string]database.Config{"local": {Name: "local", Driver: "sqlite", DSN: ":memory:", MaxConnections: 1}}}
-	query := &SQLQueryHandler{Name: "inserted", Query: `INSERT INTO items(name) VALUES ('persist me')`, Database: "local", ResultMode: "none", app: app}
-	respond := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
-		w.WriteHeader(status)
-		_, err := w.Write([]byte("response"))
-		return err
-	})
-	route := &caddyhttp.Subroute{Routes: caddyhttp.RouteList{{Handlers: []caddyhttp.MiddlewareHandler{query, transactionTestMiddleware{status: status}}}}}
-	handler := &SQLTransactionHandler{Database: "local", Route: route, app: app}
-	handler.routeHandler = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error { return query.ServeHTTP(w, r, respond) })
-	t.Cleanup(func() { _ = db.Close() })
+	query := &SQLQueryHandler{
+		Name: "inserted", Query: `INSERT INTO items(name) VALUES ('persist me')`,
+		Database: "local", ResultMode: "none",
+	}
+	provision(t, ctx, query)
+	route := &caddyhttp.Subroute{Routes: caddyhttp.RouteList{{Handlers: []caddyhttp.MiddlewareHandler{
+		query,
+		testResponse(status, "response", routeErr),
+	}}}}
+	handler := &SQLTransactionHandler{Database: "local", Route: route}
+	provision(t, ctx, handler)
 	return handler, db
 }
 
-type transactionTestMiddleware struct{ status int }
-
-func (h transactionTestMiddleware) ServeHTTP(w http.ResponseWriter, _ *http.Request, _ caddyhttp.Handler) error {
-	w.WriteHeader(h.status)
-	_, err := w.Write([]byte("response"))
-	return err
-}
-
 func TestSQLTransactionCommitsBeforeWritingBufferedResponse(t *testing.T) {
-	handler, db := transactionTestHandler(t, http.StatusCreated)
+	handler, db := transactionTestHandler(t, http.StatusCreated, nil)
 	recorder := httptest.NewRecorder()
 	if err := handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/items", nil), nil); err != nil {
 		t.Fatal(err)
@@ -60,7 +47,7 @@ func TestSQLTransactionCommitsBeforeWritingBufferedResponse(t *testing.T) {
 }
 
 func TestSQLTransactionRollsBackAtConfiguredStatusAndPreservesCaddyResponse(t *testing.T) {
-	handler, db := transactionTestHandler(t, http.StatusBadRequest)
+	handler, db := transactionTestHandler(t, http.StatusBadRequest, nil)
 	recorder := httptest.NewRecorder()
 	if err := handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/items", nil), nil); err != nil {
 		t.Fatal(err)
@@ -75,13 +62,11 @@ func TestSQLTransactionRollsBackAtConfiguredStatusAndPreservesCaddyResponse(t *t
 }
 
 func TestSQLTransactionRollsBackWhenCaddyHandlerReturnsError(t *testing.T) {
-	handler, db := transactionTestHandler(t, http.StatusOK)
-	handler.routeHandler = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-		return handler.Route.Routes[0].Handlers[0].(*SQLQueryHandler).ServeHTTP(w, r, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return errors.New("route failed") }))
-	})
+	want := errors.New("route failed")
+	handler, db := transactionTestHandler(t, http.StatusOK, want)
 	recorder := httptest.NewRecorder()
 	err := handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/items", nil), nil)
-	if err == nil || err.Error() != "route failed" {
+	if !errors.Is(err, want) {
 		t.Fatalf("error=%v, want inner Caddy handler error", err)
 	}
 	var count int

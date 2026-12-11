@@ -3,7 +3,6 @@ package reactivesql
 import (
 	"bufio"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/docup1/caddy-reactive-sql/internal/params"
 )
@@ -22,8 +22,8 @@ func TestSQLTransactionCommitsResponseBelowRollbackThreshold(t *testing.T) {
 }
 
 func testSQLTransactionCommit(t *testing.T, driver string) {
-	app, db := testSQLApp(t, driver)
-	handler := transactionInsertHandler(app, http.StatusCreated, nil)
+	app, ctx, db := testSQLApp(t, driver)
+	handler := transactionInsertHandler(t, app, ctx, http.StatusCreated, nil)
 	response := httptest.NewRecorder()
 	if err := handler.ServeHTTP(response, integrationRequest("/transaction"), nil); err != nil {
 		t.Fatal(err)
@@ -47,7 +47,7 @@ func TestSQLTransactionRollsBackOnStatusAndHandlerError(t *testing.T) {
 }
 
 func testSQLTransactionRollback(t *testing.T, driver string) {
-	app, db := testSQLApp(t, driver)
+	app, ctx, db := testSQLApp(t, driver)
 	for _, test := range []struct {
 		name   string
 		status int
@@ -57,7 +57,7 @@ func testSQLTransactionRollback(t *testing.T, driver string) {
 		{name: "handler error", status: http.StatusOK, err: caddyhttp.Error(http.StatusUnprocessableEntity, errors.New("validation_failed"))},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			handler := transactionInsertHandler(app, test.status, test.err)
+			handler := transactionInsertHandler(t, app, ctx, test.status, test.err)
 			response := httptest.NewRecorder()
 			err := handler.ServeHTTP(response, integrationRequest("/transaction"), nil)
 			if test.err != nil && err == nil {
@@ -84,24 +84,22 @@ func TestSQLSSERefreshesOnlyTheInvalidatedResourceKey(t *testing.T) {
 }
 
 func testSQLSSEResourceKey(t *testing.T, driver string) {
-	app, db := testSQLApp(t, driver)
+	_, ctx, db := testSQLApp(t, driver)
 	if _, err := db.Exec(`INSERT INTO projects(id,title) VALUES (1,'one'),(2,'two')`); err != nil {
 		t.Fatal(err)
 	}
-	project, _ := app.Model("project")
-	duration := caddyDuration(5 * time.Second)
 	stream := &SQLSSEHandler{
 		Database: "local", Resource: "project", Keys: []params.Binding{{Field: "id", Source: "query.id"}},
 		Query: `SELECT id,title FROM projects WHERE id=:id`,
 		Binds: []SQLBind{{Name: "id", Source: "query.id", Type: "int64"}}, Model: "project", Scope: "shared",
-		Heartbeat: caddyDuration(30 * time.Millisecond), MaxDuration: &duration, app: app,
-		query: `SELECT id,title FROM projects WHERE id=:id`, schema: &project,
+		Heartbeat: caddy.Duration(30 * time.Millisecond), MaxDuration: duration(5 * time.Second),
 	}
 	update := &SQLQueryHandler{
 		Name: "updated", Database: "local", Query: `UPDATE projects SET title=:title WHERE id=:id RETURNING id,title`,
 		Binds:      []SQLBind{{Name: "id", Source: "query.id", Type: "int64"}, {Name: "title", Source: "literal.changed", Type: "text"}},
-		ResultMode: "row", Model: "project", Invalidate: []InvalidationSpec{{Resource: "project", Keys: []params.Binding{{Field: "id", Source: "result.updated.id"}}}}, app: app, schema: &project,
+		ResultMode: "row", Model: "project", Invalidate: []InvalidationSpec{{Resource: "project", Keys: []params.Binding{{Field: "id", Source: "result.updated.id"}}}},
 	}
+	provision(t, ctx, stream, update)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/events/", func(w http.ResponseWriter, r *http.Request) {
 		if err := stream.ServeHTTP(w, r, nil); err != nil {
@@ -133,7 +131,6 @@ func testSQLSSEResourceKey(t *testing.T, driver string) {
 	if got := readSSEData(t, secondReader); got != `[{"id":"2","title":"two"}]` {
 		t.Fatalf("second initial snapshot=%s", got)
 	}
-	before := app.scheduler.Stats().Refreshes
 	response, err := client.Get(server.URL + "/update?id=1")
 	if err != nil {
 		t.Fatal(err)
@@ -147,35 +144,22 @@ func testSQLSSEResourceKey(t *testing.T, driver string) {
 	if got := readSSEData(t, firstReader); got != `[{"id":"1","title":"changed"}]` {
 		t.Fatalf("updated snapshot=%s", got)
 	}
-	deadline := time.Now().Add(time.Second)
-	for app.scheduler.Stats().Refreshes == before && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := app.scheduler.Stats().Refreshes - before; got != 1 {
-		t.Fatalf("resource key invalidation caused %d refreshes, want exactly one", got)
-	}
+	assertNoSSEData(t, secondReader, 150*time.Millisecond)
 }
 
-func transactionInsertHandler(app *App, status int, routeErr error) *SQLTransactionHandler {
+func transactionInsertHandler(t *testing.T, app *App, ctx caddy.Context, status int, routeErr error) *SQLTransactionHandler {
+	t.Helper()
 	query := &SQLQueryHandler{
 		Name: "inserted", Query: `INSERT INTO projects(title) VALUES (:title)`,
-		Binds: []SQLBind{{Name: "title", Source: "literal.transaction", Type: "text"}}, ResultMode: "none", app: app,
+		Binds: []SQLBind{{Name: "title", Source: "literal.transaction", Type: "text"}}, ResultMode: "none",
 	}
-	writeResponse := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
-		if routeErr != nil {
-			return routeErr
-		}
-		w.WriteHeader(status)
-		_, err := fmt.Fprint(w, "created")
-		return err
-	})
+	provision(t, ctx, query)
+	route := &caddyhttp.Subroute{Routes: caddyhttp.RouteList{{Handlers: []caddyhttp.MiddlewareHandler{query, testResponse(status, "created", routeErr)}}}}
 	handler := &SQLTransactionHandler{
 		Database: "local", Isolation: "read_committed", RollbackStatus: http.StatusBadRequest,
-		Timeout: caddyDuration(time.Second), app: app,
+		Timeout: caddy.Duration(time.Second), Route: route,
 	}
-	handler.routeHandler = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-		return query.ServeHTTP(w, r, writeResponse)
-	})
+	provision(t, ctx, handler)
 	return handler
 }
 
@@ -210,6 +194,20 @@ func readSSEData(t *testing.T, reader *bufio.Reader) string {
 			}
 		case <-timer:
 			t.Fatal("timed out waiting for SSE event")
+		}
+	}
+}
+
+func assertNoSSEData(t *testing.T, reader *bufio.Reader, duration time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(duration)
+	for time.Now().Before(deadline) {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading independent SSE stream: %v", err)
+		}
+		if strings.HasPrefix(line, "data: ") {
+			t.Fatalf("unrelated resource stream received an event: %q", line)
 		}
 	}
 }

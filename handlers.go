@@ -21,6 +21,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+var errCommitOutcomeUnknown = errors.New("commit outcome unknown")
+
 type SQLInputHandler struct {
 	Name  string           `json:"name"`
 	Model string           `json:"model"`
@@ -430,7 +432,7 @@ func (h *SQLQueryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 	}
 	resetResult := func() { h.clearResult(r, state) }
 	if ownTransaction {
-		err = runSQLWithRetries(ctx, h.Retries, attempt, resetResult, func() {
+		err = executor.RunWithRetries(ctx, h.Retries, attempt, resetResult, func() {
 			if h.app.metrics != nil {
 				h.app.metrics.RecordRetry()
 			}

@@ -76,5 +76,3 @@ func TestAppModuleRegistered(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func intPointer(value int) *int { return &value }

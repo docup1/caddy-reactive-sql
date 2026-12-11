@@ -130,7 +130,7 @@ func TestExampleCaddyfilesAdaptAndValidate(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://user:pass@127.0.0.1/app?sslmode=disable")
 	t.Setenv("SQLITE_DSN", "file:/tmp/reactive-sql-example.db")
 	adapter := caddyconfig.GetAdapter("caddyfile")
-	for _, path := range []string{"examples/Caddyfile", "examples/Caddyfile.sqlite"} {
+	for _, path := range []string{"../../examples/Caddyfile", "../../examples/Caddyfile.sqlite"} {
 		t.Run(path, func(t *testing.T) {
 			input, err := os.ReadFile(path)
 			if err != nil {
