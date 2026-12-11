@@ -6,9 +6,32 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: reactive-sql-test
     ports:
-      - "127.0.0.1:54329:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-54329}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./examples/schema.postgres.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d reactive_sql_test"]
       interval: 2s
       timeout: 2s
       retries: 20
+
+  caddy:
+    image: reactive-sql-caddy:local
+    build:
+      context: .
+      dockerfile: build/Dockerfile.caddy
+      args:
+        CADDY_VERSION: ${CADDY_VERSION:-2.10.2}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:reactive-sql-test@postgres:5432/reactive_sql_test?sslmode=disable
+    ports:
+      - "127.0.0.1:${CADDY_PORT:-8080}:8080"
+    volumes:
+      - ./examples/Caddyfile:/etc/caddy/Caddyfile:ro
+
+volumes:
+  postgres_data:

@@ -9,7 +9,8 @@ The plugin supports named PostgreSQL and SQLite connections through one adapter 
 - Go 1.25 or newer
 - Caddy 2.10.2
 - Docker Compose for the PostgreSQL integration tests
-- `psql` and `sqlite3` for loading the example schemas
+- `xcaddy` for building a host-native Caddy binary with `make build`
+- `sqlite3` for loading the optional SQLite example schema
 
 ## Code layout
 
@@ -26,16 +27,29 @@ The plugin supports named PostgreSQL and SQLite connections through one adapter 
 ## Run with PostgreSQL
 
 ```sh
-docker compose up -d --wait
-docker compose exec -T postgres psql -U postgres -d reactive_sql_test < examples/schema.postgres.sql
-export DATABASE_URL='postgres://postgres:reactive-sql-test@127.0.0.1:54329/reactive_sql_test?sslmode=disable'
-go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
-mkdir -p bin
-xcaddy build v2.10.2 --output ./bin/caddy --with github.com/docup1/caddy-reactive-sql/caddy --replace github.com/docup1/caddy-reactive-sql=.
-./bin/caddy run --config examples/Caddyfile --adapter caddyfile
+make dev
 ```
 
-The PostgreSQL example exposes `/health/live`, `/health/ready`, `POST /api/projects`, `GET /api/projects/{id}`, `GET /api/projects/{id}/stream`, and `/metrics`. The create route expects an upstream authentication handler to set `{http.auth.user.id}`.
+`make dev` builds the plugin into a Linux Caddy container, starts PostgreSQL, and serves the full [PostgreSQL example](examples/Caddyfile) at `http://127.0.0.1:8080`. PostgreSQL loads `examples/schema.postgres.sql` into the named `postgres_data` volume the first time that volume is initialized.
+
+```sh
+curl -i http://127.0.0.1:8080/health/live
+curl -i http://127.0.0.1:8080/health/ready
+make logs
+make down
+```
+
+`make down` stops and removes the containers while preserving the database volume. The PostgreSQL example exposes `/health/live`, `/health/ready`, `POST /api/projects`, `GET /api/projects/{id}`, `GET /api/projects/{id}/stream`, and `/metrics`. The create route expects an upstream authentication handler to set `{http.auth.user.id}`.
+
+To build and run a host-native Caddy binary instead of the containerized Caddy service:
+
+```sh
+go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
+make build
+docker compose up -d --wait postgres
+export DATABASE_URL='postgres://postgres:reactive-sql-test@127.0.0.1:54329/reactive_sql_test?sslmode=disable'
+./bin/caddy run --config examples/Caddyfile --adapter caddyfile
+```
 
 ## Run with SQLite
 
@@ -148,14 +162,10 @@ All Go test files are kept under the top-level `tests/` directory. The
 lifecycle; package-level tests live under matching `tests/internal/` paths.
 
 ```sh
-docker compose up -d --wait
-export TEST_DATABASE_URL='postgres://postgres:reactive-sql-test@127.0.0.1:54329/reactive_sql_test?sslmode=disable'
-go test -race -p 1 ./...
-go vet -p 1 ./...
-mkdir -p bin
-xcaddy build v2.10.2 --output ./bin/caddy --with github.com/docup1/caddy-reactive-sql/caddy --replace github.com/docup1/caddy-reactive-sql=.
-./bin/caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty
-./bin/caddy validate --config examples/Caddyfile --adapter caddyfile
+make test
+make validate
 ```
+
+`make test` builds and starts the root Compose stack, runs the Go suite with PostgreSQL integration coverage, runs `go vet`, and smoke-tests Caddy liveness, readiness, and a real SQL lookup through the full PostgreSQL example. It always stops the containers afterward and keeps the named database volume. `make validate` uses `xcaddy` to build `bin/caddy`, then adapts and validates both example Caddyfiles. Host ports can be changed with `POSTGRES_PORT` and `CADDY_PORT`, for example `make test CADDY_PORT=18080`.
 
 SQLite unit and handler integration tests run without Docker. PostgreSQL adapter and result integration tests use `TEST_DATABASE_URL` and skip when it is unset.
