@@ -1,110 +1,143 @@
 # Reactive SQL Gateway for Caddy
 
-A Caddy 2 module that runs administrator-defined PostgreSQL statements as HTTP handlers and sends full SSE snapshots after committed mutations. Caddy provides routing; PostgreSQL holds application data and business logic. This module does not implement authentication or authorization.
+Reactive SQL Gateway adds typed SQL execution, transaction, resource invalidation, SSE, a SQL-aware local cache, and database readiness checks to Caddy. Caddy keeps ownership of HTTP routes, matchers, CEL conditions, status codes, headers, response bodies, error routes, access logs, and the Prometheus endpoint.
 
-## Build and run the example
+The plugin supports named PostgreSQL and SQLite connections through one adapter boundary. Request values are always bound as SQL parameters. SQL identifiers can vary only through an explicit allowlist. There is no built-in authentication or authorization; configure those with Caddy middleware before the SQL handlers.
 
-Requirements: Go 1.25 or newer, Caddy 2, Docker Compose, and PostgreSQL 17 or newer.
+## Requirements
+
+- Go 1.25 or newer
+- Caddy 2.10.2
+- Docker Compose for the PostgreSQL integration tests
+- `psql` and `sqlite3` for loading the example schemas
+
+## Run with PostgreSQL
 
 ```sh
 docker compose up -d --wait
+docker compose exec -T postgres psql -U postgres -d reactive_sql_test < examples/schema.postgres.sql
 export DATABASE_URL='postgres://postgres:reactive-sql-test@127.0.0.1:54329/reactive_sql_test?sslmode=disable'
-go run ./examples/migrate
 go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
 xcaddy build v2.10.2 --with github.com/docup1/caddy-reactive-sql=.
 ./caddy run --config examples/Caddyfile --adapter caddyfile
 ```
 
-The example exposes `POST /api/counter`, `GET /api/counter`, `GET /api/counter/stream`, `/health/ready`, `/health/live`, and `/metrics`. Each successful increment commits in PostgreSQL before the SSE endpoint recomputes and broadcasts its complete snapshot.
+The PostgreSQL example exposes `/health/live`, `/health/ready`, `POST /api/projects`, `GET /api/projects/{id}`, `GET /api/projects/{id}/stream`, and `/metrics`. The create route expects an upstream authentication handler to set `{http.auth.user.id}`.
 
-## Configuration
+## Run with SQLite
 
-The `postgres` global option configures one pool for the Caddy process. `sql` and `sql_sse` are HTTP handler directives; their JSON module IDs are `http.handlers.sql` and `http.handlers.sql_sse`.
+```sh
+mkdir -p /tmp/reactive-sql
+sqlite3 /tmp/reactive-sql/projects.db < examples/schema.sqlite.sql
+export SQLITE_DSN='file:/tmp/reactive-sql/projects.db'
+./caddy run --config examples/Caddyfile.sqlite --adapter caddyfile
+```
+
+Both examples use the same result models and SQL statements. The schema files contain the small driver-specific difference needed for generated integer IDs.
+
+## Configuration model
+
+Declare named databases, data models, resources, and cache stores in the global `reactive_sql` block. HTTP handlers reference those names. See the complete [PostgreSQL Caddyfile](examples/Caddyfile) and [SQLite Caddyfile](examples/Caddyfile.sqlite).
 
 ```caddyfile
 {
-    postgres {
-        dsn {$DATABASE_URL}
-        max_connections 30
-        min_connections 2
-        connect_timeout 5s
-    }
-}
-
-:8080 {
-    route {
-        @create {
-            method POST
-            path /api/items
+    reactive_sql {
+        database primary {
+            driver postgres
+            dsn {$DATABASE_URL}
         }
-        handle @create {
-            sql {
-                query "SELECT api.create_item($1, $2)"
-                param {http.auth.user.id} uuid
-                param body.name text
-                result scalar
-                status 201
-                trigger /api/items/stream
-            }
+        model project {
+            field id int64 { required }
+            field title text { required }
         }
-
-        @stream {
-            method GET
-            path /api/items/stream
-        }
-        handle @stream {
-            sql_sse {
-                query "SELECT * FROM api.get_items() ORDER BY id"
-                scope shared
-                heartbeat 30s
-                debounce 100ms
-            }
+        resource project {
+            key id int64
         }
     }
 }
 ```
 
-Use Caddy's normal matchers and middleware to protect routes before `sql` or `sql_sse`. Every `param` is passed as a typed PostgreSQL parameter; request data is never interpolated into SQL. Private SSE groups are isolated per connection by default. `shared` groups require identical parameter values. Configure SSE routes with static exact paths so triggers can be checked during Caddy startup.
+`sql_input` validates and names values from the body, query string, headers, cookies, Caddy placeholders, literals, earlier inputs, or earlier SQL results. A model field defines its type, required/null behavior, defaults, and constraints.
 
-The Caddyfile adapter produces the equivalent JSON app and HTTP handler modules. Their IDs are `reactive_sql`, `http.handlers.sql`, `http.handlers.sql_sse`, and `http.handlers.sql_health`. `caddy adapt` followed by `caddy validate` checks the JSON form.
+```caddyfile
+sql_input create_input {
+    model project_create
+    bind title body.project.title
+    bind page query.page
+}
+```
 
-## Parameters and SQL results
+`sql_query` accepts one static statement or an administrator-selected SQL file. Named `:bind` values are converted to driver parameters; positional parameters and request interpolation in SQL are rejected. A query publishes a canonical result at `{http.vars.sql.<name>.json}` plus row count, success state, and explicitly exposed CEL fields. Use Caddy `respond`, `header`, `route`, `handle`, matchers, and CEL to shape and branch on results.
 
-Each `param` adds one positional argument to the configured SQL statement, in declaration order. Supported sources are `{placeholder}`, `body.<key>`, `query.<key>`, `header.<name>`, `cookie.<name>`, and `literal.<value>`. Supported PostgreSQL types are `text`, `bool`, `int64`, `numeric`, `uuid`, `jsonb`, and `timestamptz`. Add `optional` to pass SQL NULL when a source is absent. Required missing values, invalid JSON, duplicate query values, and invalid typed values return 400. JSON request bodies are limited to 1 MiB; larger bodies return 413.
+```caddyfile
+sql_query lookup {
+    database primary
+    query "SELECT id, title FROM projects WHERE id = :id"
+    bind id query.id int64
+    result row
+    model project_row
+    expose id
+}
 
-`result` accepts `rows` (the default), `row`, `scalar`, or `none`. `rows` always returns an array; `row` requires exactly one row and returns 404 if none exists; `scalar` requires exactly one row and column; `none` returns no body and defaults to 204. For `none`, set `status` explicitly if another success status is needed. Integer `int8` and `numeric` results are strings to preserve precision, UUIDs and timestamps are strings, JSONB stays native JSON, and SQL NULL stays `null`. Duplicate result column names are rejected. Responses are limited to 10,000 rows and 4 MiB; an over-limit result rolls back before commit.
+@found expression `{http.vars.sql.lookup.row_count} > 0`
+handle @found {
+    header Content-Type application/json
+    respond "{http.vars.sql.lookup.json}"
+}
+```
 
-Queries must contain one SQL statement. The plugin rejects transaction/session control, session-scoped advisory locks, temporary tables, and `set_config`. Put multi-step business operations in PostgreSQL functions. Each HTTP call, including reads, runs in its own transaction. `transaction` supports `isolation` (`read_committed`, `repeatable_read`, or `serializable`), `read_only`, `timeout` (5s by default), and `retries` (0 by default, maximum 5). Only serialization failures and deadlocks retry the whole transaction. An unknown COMMIT outcome returns 503 with `commit_outcome_unknown` and does not retry; configured triggers are conservatively refreshed.
+For dynamic table or column names, declare a closed allowlist and use a SQL identifier marker. Each allowlisted identifier segment is quoted; arbitrary request text never becomes SQL syntax.
 
-## Reactive SSE behavior
+```caddyfile
+sql_query list {
+    database primary
+    query "SELECT id, title FROM {{identifier:table}} ORDER BY id"
+    identifier table query.table projects archived_projects
+    result rows
+    model project_row
+}
+```
 
-Every accepted SSE connection registers before its initial read and receives a full `snapshot` array. After a successful SQL handler COMMIT, each configured `trigger` marks the target endpoint dirty; the scheduler reruns that endpoint's SQL using the subscription's fixed parameters. It does not send mutation parameters to the subscriber. Triggers must resolve to one unique exact SSE path in the same site, and startup rejects missing or ambiguous targets.
+## Transactions and errors
 
-`scope private` is the default and creates an isolated refresh group per connection. Explicit `scope shared` groups clients with identical typed parameters and broadcasts one snapshot to that group. Use shared only when all clients are meant to see the same query result. `distinct` defaults to true, so an unchanged canonical JSON snapshot is not resent. The first snapshot is always sent. Clients replace local state on each snapshot; reconnect opens a new query and gets a current snapshot. Event IDs and replay are not provided.
+`sql_transaction` starts a single-database transaction around an ordinary Caddy `route`. SQL results are available to later handlers in that route. Caddy responses are buffered until commit. Handler errors, request cancellation, response limits, and statuses at or above `rollback_status` cause rollback. The default threshold is 400. SQL-triggered errors use normal Caddy `handle_errors`; the plugin publishes safe `{http.vars.sql.error.code}` and `{http.vars.sql.error.request_id}` values and does not format an error body.
 
-SSE defaults are a 30s heartbeat, 100ms debounce, 1,000 subscribers and 500 refresh groups per endpoint, a 10s write timeout, and a 5m maximum connection lifetime. Refresh concurrency defaults to 8 and is bounded by the PostgreSQL pool. Slow clients keep only their newest pending snapshot; write timeouts close them. Refresh failures send a generic `error` event, keep the last successful snapshot, and retry with backoff. Permission errors close the affected subscription. `Cache-Control: no-transform` and `X-Accel-Buffering: no` are set for streaming responses.
+An individual `sql_query` outside a transaction commits its short transaction before it invokes the next handler. A later Caddy error cannot roll back that committed query. Unknown commit outcomes are never retried and trigger conservative resource invalidation.
 
-## Errors and operations
+## SSE and resources
 
-Errors use `{"error":{"code":"...","message":"...","request_id":"..."}}`; PostgreSQL text, SQL, parameters, DSNs, and stack traces are not returned. Common statuses are 400 for invalid parameters, 403 for SQLSTATE 42501, 404 for a missing `row`, 409 for uniqueness or exhausted serialization retries, 422 for other integrity constraints, 429 for endpoint limits, 503 for database failures or unknown COMMIT, and 504 for timeouts.
+`sql_sse` uses Caddy matchers such as `path_regexp`; capture placeholders like `{http.regexp.project_stream.1}` can supply resource keys and SQL binds. Every connection gets a full JSON snapshot. `private` scope is the default; `shared` scope only groups clients whose typed resource key and SQL inputs match. A committed query declaring `invalidate` refreshes only the matching resource groups. SSE is process-local, uses short read transactions, and sends a fresh snapshot after reconnect.
 
-`sql_health` supports `check readiness` (a database ping) and `check liveness` (process state). Caddy's `metrics` handler exposes bounded-label module metrics for HTTP requests/errors/latency, pool usage and waits, transaction retries, active SSE clients/groups, refreshes/errors/duration, coalesced triggers, and slow-client disconnects. Structured SQL request logs include request ID, endpoint, duration, HTTP status, SQLSTATE, and transaction outcome without SQL parameters.
+Defaults are a 30-second heartbeat, 100-millisecond debounce, 1,000 subscribers and 500 groups per endpoint, a 10-second write timeout, and a five-minute connection lifetime. Refresh concurrency is bounded by the local worker limit. Slow clients are disconnected; refresh errors send a generic SSE error event and retry with backoff.
 
-The module does not implement authentication, authorization, credentials, or sessions. External middleware must set any placeholders used by a query; a missing required placeholder returns 400. SSE parameters are captured at connection time and are not revalidated during the stream. Each Caddy process has its own registry, so database writes that bypass configured handlers and writes from other Caddy instances do not trigger refreshes. Delivery is best-effort; clients recover current state by reconnecting.
+## SQL-aware cache
 
-## Test and verify
+`sql_cache` is an opt-in, process-local cache for successful GET/HEAD responses from a nested Caddy route. It supports TTL, LRU capacity bounds, ETag/304, and resource-key invalidation. It bypasses requests with bodies and does not cache errors, non-200 responses, `Set-Cookie`, or streaming responses.
+
+Personal caches require an `access_key` from trusted middleware; public caches must explicitly set `public true`. Include every request value that changes the response in `key` directives. Caddy `header` configures `Cache-Control` and other HTTP headers. SQLite and PostgreSQL use the same cache behavior; each Caddy process has its own entries.
+
+## Readiness, metrics, and JSON configuration
+
+Use Caddy `respond 204` for liveness. `sql_health { check readiness }` pings all configured databases or the names explicitly listed with `database <name>`, then passes control to the next Caddy handler. Put Caddy's `metrics` handler on the desired route (the examples use `/metrics`); the plugin registers only SQL, database, SSE, and cache metrics in Caddy's registry. Use Caddy's `log` for HTTP access logs.
+
+Every module has a JSON representation. Generate the canonical JSON for the installed Caddy version with:
+
+```sh
+./caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty
+```
+
+The resulting `apps.reactive_sql` object contains named databases, models, resources, and cache stores. HTTP modules use IDs `http.handlers.sql_input`, `http.handlers.sql_query`, `http.handlers.sql_transaction`, `http.handlers.sql_sse`, `http.handlers.sql_cache`, and `http.handlers.sql_health`. `caddy validate` provisions and validates the adapted JSON without starting the Caddy servers.
+
+## Verification
 
 ```sh
 docker compose up -d --wait
-TEST_DATABASE_URL="$DATABASE_URL" go test -race ./...
-go vet ./...
+export TEST_DATABASE_URL='postgres://postgres:reactive-sql-test@127.0.0.1:54329/reactive_sql_test?sslmode=disable'
+go test -race -p 1 ./...
+go vet -p 1 ./...
 xcaddy build v2.10.2 --with github.com/docup1/caddy-reactive-sql=.
 ./caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty
 ./caddy validate --config examples/Caddyfile --adapter caddyfile
 ```
 
-PostgreSQL integration tests skip when `TEST_DATABASE_URL` is unset. CI runs unit and integration tests with `-race`, builds Caddy, validates the example, and exercises SQL, SSE, readiness, and metrics over HTTP.
-
-## Scope
-
-The MVP uses a single Caddy process and PostgreSQL instance. It does not provide authorization, sessions, cross-process invalidation, CDC, WebSockets, or guaranteed event delivery. SSE sends complete snapshots; clients replace local state on each `snapshot` event and reconnect for a fresh snapshot.
+SQLite unit and handler integration tests run without Docker. PostgreSQL adapter and result integration tests use `TEST_DATABASE_URL` and skip when it is unset.

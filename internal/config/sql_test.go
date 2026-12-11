@@ -16,14 +16,16 @@ func TestValidateSQLAllowsOneStatementWithSemicolonsInLiterals(t *testing.T) {
 		}
 	}
 }
-func TestValidateParamRequiresSupportedTypeAndSource(t *testing.T) {
-	if err := ValidateParam("body.name", "text", false); err != nil {
-		t.Fatal(err)
+
+func TestValidateReadOnlySQLRejectsMutatingStatementsAndCTEs(t *testing.T) {
+	for _, query := range []string{"INSERT INTO t VALUES (1)", "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "SELECT 1; UPDATE t SET n = 2", "PRAGMA user_version"} {
+		if err := ValidateReadOnlySQL(query); err == nil {
+			t.Errorf("accepted non-read-only SQL %q", query)
+		}
 	}
-	if err := ValidateParam("body.name", "unknown", false); err == nil {
-		t.Fatal("unknown SQL type accepted")
-	}
-	if err := ValidateParam("client.name", "text", false); err == nil {
-		t.Fatal("invalid parameter source accepted")
+	for _, query := range []string{"SELECT 1", "WITH x AS (SELECT 1) SELECT * FROM x", "VALUES (1)"} {
+		if err := ValidateReadOnlySQL(query); err != nil {
+			t.Errorf("rejected read-only SQL %q: %v", query, err)
+		}
 	}
 }

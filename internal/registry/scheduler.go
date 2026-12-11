@@ -34,6 +34,7 @@ type EndpointLimits struct {
 	MaxGroups      int
 	Distinct       bool
 	Debounce       time.Duration
+	EndpointKey    string
 }
 type Subscription struct {
 	scheduler *Scheduler
@@ -57,6 +58,7 @@ type Scheduler struct {
 	mu                sync.Mutex
 	groups            map[string]*group
 	byEndpoint        map[string]map[string]*group
+	byLimitEndpoint   map[string]map[string]*group
 	sem               chan struct{}
 	wg                sync.WaitGroup
 	debounce          time.Duration
@@ -67,21 +69,21 @@ type Scheduler struct {
 	refreshNanos      int64
 }
 type group struct {
-	key, endpoint, host, path string
-	scope                     string
-	limits                    EndpointLimits
-	refresh                   RefreshFunc
-	ctx                       context.Context
-	cancel                    context.CancelFunc
-	subs                      map[string]*subscriber
-	revision                  uint64
-	dirty                     bool
-	running                   bool
-	hasSnapshot               bool
-	last                      []byte
-	signal                    chan struct{}
-	backoff                   time.Duration
-	debounce                  time.Duration
+	key, endpoint, limitEndpoint, host, path string
+	scope                                    string
+	limits                                   EndpointLimits
+	refresh                                  RefreshFunc
+	ctx                                      context.Context
+	cancel                                   context.CancelFunc
+	subs                                     map[string]*subscriber
+	revision                                 uint64
+	dirty                                    bool
+	running                                  bool
+	hasSnapshot                              bool
+	last                                     []byte
+	signal                                   chan struct{}
+	backoff                                  time.Duration
+	debounce                                 time.Duration
 }
 type subscriber struct {
 	id        string
@@ -99,7 +101,7 @@ func New(opts Options) *Scheduler {
 		opts.Debounce = 0
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Scheduler{ctx: ctx, cancel: cancel, groups: make(map[string]*group), byEndpoint: make(map[string]map[string]*group), sem: make(chan struct{}, opts.Workers), debounce: opts.Debounce}
+	return &Scheduler{ctx: ctx, cancel: cancel, groups: make(map[string]*group), byEndpoint: make(map[string]map[string]*group), byLimitEndpoint: make(map[string]map[string]*group), sem: make(chan struct{}, opts.Workers), debounce: opts.Debounce}
 }
 func (s *Scheduler) Subscribe(ctx context.Context, host, path, scope string, args []any, refresh RefreshFunc, limits EndpointLimits) (*Subscription, []byte, error) {
 	if scope != "shared" {
@@ -113,6 +115,10 @@ func (s *Scheduler) Subscribe(ctx context.Context, host, path, scope string, arg
 	}
 	path = normalizePath(path)
 	endpoint := normalizeHost(host) + "\x00" + path
+	limitEndpoint := endpoint
+	if limits.EndpointKey != "" {
+		limitEndpoint = normalizeHost(host) + "\x00" + normalizePath(limits.EndpointKey)
+	}
 	argsJSON, err := json.Marshal(args)
 	if err != nil {
 		return nil, nil, err
@@ -127,7 +133,7 @@ func (s *Scheduler) Subscribe(ctx context.Context, host, path, scope string, arg
 		s.mu.Unlock()
 		return nil, nil, ErrStopped
 	}
-	ep := s.byEndpoint[endpoint]
+	ep := s.byLimitEndpoint[limitEndpoint]
 	var endpointSubscribers int
 	for _, existing := range ep {
 		endpointSubscribers += len(existing.subs)
@@ -143,13 +149,16 @@ func (s *Scheduler) Subscribe(ctx context.Context, host, path, scope string, arg
 			return nil, nil, ErrLimit
 		}
 		gctx, gcancel := context.WithCancel(s.ctx)
-		g = &group{key: key, endpoint: endpoint, host: normalizeHost(host), path: path, scope: scope, limits: limits, refresh: refresh, ctx: gctx, cancel: gcancel, subs: make(map[string]*subscriber), revision: 1, dirty: true, signal: make(chan struct{}, 1), backoff: 250 * time.Millisecond, debounce: limits.Debounce}
+		g = &group{key: key, endpoint: endpoint, limitEndpoint: limitEndpoint, host: normalizeHost(host), path: path, scope: scope, limits: limits, refresh: refresh, ctx: gctx, cancel: gcancel, subs: make(map[string]*subscriber), revision: 1, dirty: true, signal: make(chan struct{}, 1), backoff: 250 * time.Millisecond, debounce: limits.Debounce}
 		s.groups[key] = g
-		if ep == nil {
-			ep = make(map[string]*group)
-			s.byEndpoint[endpoint] = ep
+		if s.byEndpoint[endpoint] == nil {
+			s.byEndpoint[endpoint] = make(map[string]*group)
 		}
-		ep[key] = g
+		s.byEndpoint[endpoint][key] = g
+		if s.byLimitEndpoint[limitEndpoint] == nil {
+			s.byLimitEndpoint[limitEndpoint] = make(map[string]*group)
+		}
+		s.byLimitEndpoint[limitEndpoint][key] = g
 		s.wg.Add(1)
 		go s.run(g)
 	}
@@ -226,12 +235,20 @@ func (s *Scheduler) remove(g *group, id string) {
 	delete(g.subs, id)
 	close(sub.events)
 	if len(g.subs) == 0 {
-		delete(s.groups, g.key)
-		delete(s.byEndpoint[g.endpoint], g.key)
-		if len(s.byEndpoint[g.endpoint]) == 0 {
-			delete(s.byEndpoint, g.endpoint)
-		}
+		s.deleteGroupLocked(g)
 		g.cancel()
+	}
+}
+
+func (s *Scheduler) deleteGroupLocked(g *group) {
+	delete(s.groups, g.key)
+	delete(s.byEndpoint[g.endpoint], g.key)
+	if len(s.byEndpoint[g.endpoint]) == 0 {
+		delete(s.byEndpoint, g.endpoint)
+	}
+	delete(s.byLimitEndpoint[g.limitEndpoint], g.key)
+	if len(s.byLimitEndpoint[g.limitEndpoint]) == 0 {
+		delete(s.byLimitEndpoint, g.limitEndpoint)
 	}
 }
 func (s *Scheduler) Stop() {
@@ -250,6 +267,7 @@ func (s *Scheduler) Stop() {
 	}
 	s.groups = make(map[string]*group)
 	s.byEndpoint = make(map[string]map[string]*group)
+	s.byLimitEndpoint = make(map[string]map[string]*group)
 	s.mu.Unlock()
 	s.wg.Wait()
 }
@@ -352,11 +370,7 @@ func (s *Scheduler) run(g *group) {
 				close(sub.events)
 				delete(g.subs, id)
 			}
-			delete(s.groups, g.key)
-			delete(s.byEndpoint[g.endpoint], g.key)
-			if len(s.byEndpoint[g.endpoint]) == 0 {
-				delete(s.byEndpoint, g.endpoint)
-			}
+			s.deleteGroupLocked(g)
 			g.cancel()
 			s.mu.Unlock()
 			return

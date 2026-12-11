@@ -2,21 +2,23 @@ package observability
 
 import (
 	"testing"
-	"time"
 
 	"github.com/docup1/caddy-reactive-sql/internal/registry"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-func TestMetricsExposeRequestsWithoutUserLabels(t *testing.T) {
+func TestMetricsExposeSQLSignalsWithoutUserLabels(t *testing.T) {
 	reg := prometheus.NewRegistry()
-	m, err := New(reg, func() PoolSnapshot { return PoolSnapshot{Acquired: 2, Idle: 3, WaitCount: 4, WaitSeconds: 0.5} }, func() registry.Stats { return registry.Stats{Groups: 5, Subscribers: 6, Refreshes: 7} }, func() uint64 { return 8 })
+	m, err := New(reg, func() PoolSnapshot { return PoolSnapshot{Acquired: 2, Idle: 3, WaitCount: 4, WaitSeconds: 0.5} }, func() registry.Stats { return registry.Stats{Groups: 5, Subscribers: 6, Refreshes: 7} })
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.RecordRequest(201, 25*time.Millisecond)
-	m.RecordRequest(500, 50*time.Millisecond)
 	m.RecordSlowClient()
+	m.RecordRetry()
+	m.RecordCacheHit()
+	m.RecordCacheMiss()
+	m.RecordCacheEvictions(2)
+	m.RecordCacheInvalidation()
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -30,7 +32,7 @@ func TestMetricsExposeRequestsWithoutUserLabels(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"caddy_reactive_sql_http_requests_total", "caddy_reactive_sql_http_errors_total", "caddy_reactive_sql_pool_acquired_connections", "caddy_reactive_sql_sse_active_clients", "caddy_reactive_sql_transaction_retries_total"} {
+	for _, name := range []string{"caddy_reactive_sql_pool_acquired_connections", "caddy_reactive_sql_sse_active_clients", "caddy_reactive_sql_retries_total", "caddy_reactive_sql_cache_hits_total", "caddy_reactive_sql_cache_misses_total", "caddy_reactive_sql_cache_evictions_total", "caddy_reactive_sql_cache_invalidations_total"} {
 		if !found[name] {
 			t.Errorf("missing metric %s", name)
 		}

@@ -6,7 +6,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
-	"github.com/docup1/caddy-reactive-sql/internal/config"
+	"github.com/docup1/caddy-reactive-sql/internal/database"
 )
 
 func (a *App) validateRoutes() error {
@@ -18,69 +18,99 @@ func (a *App) validateRoutes() error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("loading HTTP app for trigger validation: %w", err)
+		return fmt.Errorf("loading HTTP app for SQL route validation: %w", err)
 	}
 	httpApp, ok := raw.(*caddyhttp.App)
 	if !ok {
 		return fmt.Errorf("http app has unexpected type %T", raw)
 	}
-	var targets []config.RouteTarget
-	collect := func(routes caddyhttp.RouteList) { walkRoutes(routes, nil, nil, &targets) }
 	for _, server := range httpApp.Servers {
-		collect(server.Routes)
-	}
-	if err := config.ValidateTargets(targets); err != nil {
-		return fmt.Errorf("validating SQL SSE trigger paths: %w", err)
+		if err := a.validateRouteList(server.Routes, "", ""); err != nil {
+			return err
+		}
 	}
 	return nil
 }
-func walkRoutes(routes caddyhttp.RouteList, inheritedHosts, inheritedPaths []string, targets *[]config.RouteTarget) {
+
+// validateRouteList checks only SQL execution context. Caddy retains ownership
+// of matcher, path, branch, and handler ordering semantics.
+func (a *App) validateRouteList(routes caddyhttp.RouteList, transactionDB, cacheDB string) error {
 	for _, route := range routes {
-		hosts, paths := matcherTargets(route)
-		if len(hosts) == 0 {
-			hosts = inheritedHosts
-		}
-		if len(paths) == 0 {
-			paths = inheritedPaths
-		}
 		for _, handler := range route.Handlers {
 			switch h := handler.(type) {
-			case *SQLHandler:
-				*targets = append(*targets, config.RouteTarget{Hosts: hosts, Paths: paths, Triggers: h.Triggers})
-			case *SSEHandler:
-				*targets = append(*targets, config.RouteTarget{Hosts: hosts, Paths: paths, SSE: true})
+			case *SQLQueryHandler:
+				databaseName := h.Database
+				if transactionDB != "" {
+					if databaseName != "" && databaseName != transactionDB {
+						return fmt.Errorf("sql_query %q database %q does not match sql_transaction database %q", h.Name, databaseName, transactionDB)
+					}
+					databaseName = transactionDB
+				} else if cacheDB != "" {
+					if databaseName != "" && databaseName != cacheDB {
+						return fmt.Errorf("sql_query %q database %q does not match sql_cache database %q", h.Name, databaseName, cacheDB)
+					}
+					databaseName = cacheDB
+				}
+				if databaseName == "" {
+					return fmt.Errorf("sql_query %q requires database outside sql_transaction and sql_cache", h.Name)
+				}
+				config, exists := a.Databases[databaseName]
+				if !exists {
+					return fmt.Errorf("sql_query %q references unknown database %q", h.Name, databaseName)
+				}
+				if h.query != "" {
+					compiledQuery, err := validateSQLIdentifiers(h.query, h.Identifiers)
+					if err != nil {
+						return fmt.Errorf("sql_query %q identifier contract: %w", h.Name, err)
+					}
+					values := make(map[string]any, len(h.Binds))
+					for _, bind := range h.Binds {
+						values[bind.Name] = nil
+					}
+					if _, _, err := database.RewriteNamedParameters(compiledQuery, config.Driver, values); err != nil {
+						return fmt.Errorf("sql_query %q is incompatible with database %q: %w", h.Name, databaseName, err)
+					}
+				}
+			case *SQLTransactionHandler:
+				if transactionDB != "" {
+					return errors.New("nested sql_transaction is not supported")
+				}
+				if cacheDB != "" {
+					return errors.New("sql_transaction cannot be nested in sql_cache")
+				}
+				if _, exists := a.Databases[h.Database]; !exists {
+					return fmt.Errorf("sql_transaction references unknown database %q", h.Database)
+				}
+				if h.Route != nil {
+					if err := a.validateRouteList(h.Route.Routes, h.Database, ""); err != nil {
+						return err
+					}
+				}
+			case *SQLCacheHandler:
+				if transactionDB != "" {
+					return errors.New("sql_cache cannot run inside sql_transaction")
+				}
+				if h.Route != nil {
+					if err := a.validateRouteList(h.Route.Routes, "", h.database); err != nil {
+						return err
+					}
+				}
+			case *SQLSSEHandler:
+				if transactionDB != "" {
+					return errors.New("sql_sse cannot run inside sql_transaction")
+				}
+				if cacheDB != "" {
+					return errors.New("sql_sse cannot run inside sql_cache")
+				}
+				if _, exists := a.Databases[h.Database]; !exists {
+					return fmt.Errorf("sql_sse references unknown database %q", h.Database)
+				}
 			case *caddyhttp.Subroute:
-				walkRoutes(h.Routes, hosts, paths, targets)
-			}
-		}
-	}
-}
-func matcherTargets(route caddyhttp.Route) (hosts, paths []string) {
-	for _, set := range route.MatcherSets {
-		for _, matcher := range set {
-			switch m := matcher.(type) {
-			case caddyhttp.MatchHost:
-				hosts = append(hosts, []string(m)...)
-			case *caddyhttp.MatchHost:
-				if m != nil {
-					hosts = append(hosts, []string(*m)...)
-				}
-			case caddyhttp.MatchPath:
-				for _, path := range []string(m) {
-					if config.StaticPath(path) {
-						paths = append(paths, path)
-					}
-				}
-			case *caddyhttp.MatchPath:
-				if m != nil {
-					for _, path := range []string(*m) {
-						if config.StaticPath(path) {
-							paths = append(paths, path)
-						}
-					}
+				if err := a.validateRouteList(h.Routes, transactionDB, cacheDB); err != nil {
+					return err
 				}
 			}
 		}
 	}
-	return unique(hosts), unique(paths)
+	return nil
 }

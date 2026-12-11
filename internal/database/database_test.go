@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -110,3 +111,31 @@ func TestSQLiteOpenRunsParameterizedQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPostgresOpenRunsNamedParameterizedQueries(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+	cfg := Config{Name: "test", Driver: "postgres", DSN: dsn, MaxConnections: 1, MinConnections: intPointer(0)}
+	db, err := Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	value := `x'); DROP TABLE projects; --`
+	query, args, err := RewriteNamedParameters(`SELECT :id::int8 AS id, :value AS value`, cfg.Driver, map[string]any{"id": int64(7), "value": value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	var got string
+	if err := db.QueryRowContext(context.Background(), query, args...).Scan(&id, &got); err != nil {
+		t.Fatal(err)
+	}
+	if id != 7 || got != value {
+		t.Fatalf("query returned (%d, %q), want (%d, %q)", id, got, 7, value)
+	}
+}
+
+func intPointer(value int) *int { return &value }

@@ -2,529 +2,689 @@ package reactivesql
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/docup1/caddy-reactive-sql/internal/config"
+	"github.com/docup1/caddy-reactive-sql/internal/database"
+	"github.com/docup1/caddy-reactive-sql/internal/executor"
+	"github.com/docup1/caddy-reactive-sql/internal/model"
 	"github.com/docup1/caddy-reactive-sql/internal/params"
-	"github.com/docup1/caddy-reactive-sql/internal/registry"
-	"github.com/docup1/caddy-reactive-sql/internal/result"
-	"github.com/docup1/caddy-reactive-sql/internal/transaction"
 	"github.com/jackc/pgx/v5/pgconn"
-	"go.uber.org/zap"
 )
 
-type Param = params.Param
-type Event = registry.Event
-
-type TransactionConfig struct {
-	Isolation string         `json:"isolation,omitempty"`
-	ReadOnly  bool           `json:"read_only,omitempty"`
-	Timeout   caddy.Duration `json:"timeout,omitempty"`
-	Retries   int            `json:"retries,omitempty"`
+type SQLInputHandler struct {
+	Name  string           `json:"name"`
+	Model string           `json:"model"`
+	Binds []params.Binding `json:"bind,omitempty"`
+	app   *App
 }
 
-func (t TransactionConfig) options() transaction.Options {
-	return transaction.Options{Isolation: t.Isolation, ReadOnly: t.ReadOnly, Timeout: time.Duration(t.Timeout), Retries: t.Retries}
+func (SQLInputHandler) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{ID: "http.handlers.sql_input", New: func() caddy.Module { return new(SQLInputHandler) }}
 }
-func (t TransactionConfig) validate() error {
-	switch t.Isolation {
-	case "", "read_committed", "repeatable_read", "serializable":
-	default:
-		return errors.New("unsupported isolation level")
+
+func (h *SQLInputHandler) Validate() error {
+	if !modelNamePattern.MatchString(h.Name) || !modelNamePattern.MatchString(h.Model) {
+		return errors.New("sql_input requires valid name and model")
 	}
-	if t.Timeout < 0 {
-		return errors.New("transaction timeout must be positive")
-	}
-	if t.Retries < 0 || t.Retries > 5 {
-		return errors.New("transaction retries must be between zero and five")
+	seen := make(map[string]bool, len(h.Binds))
+	for _, bind := range h.Binds {
+		if !validFieldName(bind.Field) || seen[bind.Field] {
+			return fmt.Errorf("sql_input has invalid or duplicate field %q", bind.Field)
+		}
+		if err := params.ValidateSource(bind.Source); err != nil {
+			return err
+		}
+		seen[bind.Field] = true
 	}
 	return nil
 }
 
-type SQLHandler struct {
-	Query       string            `json:"query,omitempty"`
-	Params      []Param           `json:"params,omitempty"`
-	Result      string            `json:"result,omitempty"`
-	Status      int               `json:"status,omitempty"`
-	Triggers    []string          `json:"triggers,omitempty"`
-	Transaction TransactionConfig `json:"transaction,omitempty"`
-	app         *App
-	logger      *zap.Logger
-}
-
-func (SQLHandler) CaddyModule() caddy.ModuleInfo {
-	return caddy.ModuleInfo{ID: "http.handlers.sql", New: func() caddy.Module { return new(SQLHandler) }}
-}
-func (h *SQLHandler) Validate() error {
-	if strings.TrimSpace(h.Query) == "" {
-		return errors.New("query is required")
-	}
-	if err := validateSQL(h.Query); err != nil {
-		return err
-	}
-	switch h.Result {
-	case "", "rows", "row", "scalar", "none":
-	default:
-		return errors.New("result must be rows, row, scalar, or none")
-	}
-	if h.Status != 0 && (h.Status < 200 || h.Status > 599) {
-		return errors.New("status must be between 200 and 599")
-	}
-	if h.Status == 204 && h.Result != "" && h.Result != "none" {
-		return errors.New("status 204 requires result none")
-	}
-	if h.Status == 204 && h.Result == "" {
-		return errors.New("status 204 requires result none")
-	}
-	for _, p := range h.Params {
-		if err := validateParam(p); err != nil {
-			return err
-		}
-	}
-	for _, path := range h.Triggers {
-		if !staticPath(path) {
-			return fmt.Errorf("trigger path %q must be an absolute static path", path)
-		}
-	}
-	return h.Transaction.validate()
-}
-func (h *SQLHandler) Provision(ctx caddy.Context) error {
+func (h *SQLInputHandler) Provision(ctx caddy.Context) error {
 	if err := h.Validate(); err != nil {
 		return err
 	}
-	mod, err := ctx.AppIfConfigured(appModuleID)
+	app, err := configuredApp(ctx)
 	if err != nil {
-		return fmt.Errorf("SQL handler requires the postgres global option: %w", err)
+		return err
 	}
-	a, ok := mod.(*App)
+	schema, ok := app.Model(h.Model)
 	if !ok {
-		return fmt.Errorf("%s app has unexpected type %T", appModuleID, mod)
+		return fmt.Errorf("sql_input %q references unknown model %q", h.Name, h.Model)
 	}
-	h.app = a
-	h.logger = ctx.Logger().Named("sql")
+	if err := validateModelBindings(schema, h.Binds); err != nil {
+		return fmt.Errorf("sql_input %q: %w", h.Name, err)
+	}
+	h.app = app
 	return nil
-}
-func (h *SQLHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler) error {
-	started := time.Now()
-	requestID := requestID(r)
-	placeholder := func(name string) (any, bool) {
-		if repl, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer); ok {
-			return repl.Get(name)
-		}
-		return nil, false
-	}
-	args, err := params.Resolve(r, h.Params, placeholder)
-	if err != nil {
-		status, code := 400, "invalid_parameter"
-		if errors.Is(err, params.ErrBodyTooLarge) {
-			status, code = 413, "request_too_large"
-		}
-		h.writeError(w, status, code, requestID)
-		h.logRequest(requestID, r, status, "", "not_started", time.Since(started))
-		return nil
-	}
-	shape := h.Result
-	if shape == "" {
-		shape = "rows"
-	}
-	data, err := transaction.Execute(r.Context(), h.app.pool, h.Transaction.options(), h.Query, args, shape)
-	if err != nil {
-		status, code, sqlState := httpStatus(err), errorCode(err), sqlState(err)
-		outcome := "not_committed"
-		if errors.Is(err, transaction.ErrCommitUnknown) {
-			outcome = "unknown"
-			h.trigger(r.Host)
-		}
-		h.writeError(w, status, code, requestID)
-		h.logRequest(requestID, r, status, sqlState, outcome, time.Since(started))
-		return nil
-	}
-	h.trigger(r.Host)
-	status := h.Status
-	if status == 0 {
-		status = 200
-		if shape == "none" {
-			status = 204
-		}
-	}
-	h.logRequest(requestID, r, status, "", "committed", time.Since(started))
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	if status != 204 && status != 304 {
-		_, _ = w.Write(data)
-	}
-	return nil
-}
-func (h *SQLHandler) trigger(host string) {
-	for _, path := range unique(h.Triggers) {
-		processGenerations.Trigger(host, path)
-	}
-}
-func (h *SQLHandler) writeError(w http.ResponseWriter, status int, code, requestID string) {
-	writeJSONError(w, status, code, requestID)
-}
-func (h *SQLHandler) logRequest(id string, r *http.Request, status int, state, outcome string, duration time.Duration) {
-	if h.logger != nil {
-		h.logger.Info("SQL request completed", zap.String("request_id", id), zap.String("endpoint", r.URL.Path), zap.Duration("duration", duration), zap.Int("status", status), zap.String("sqlstate", state), zap.String("transaction_outcome", outcome))
-	}
-	if h.app != nil && h.app.metrics != nil {
-		h.app.metrics.RecordRequest(status, duration)
-	}
 }
 
-type SSEHandler struct {
-	Query          string            `json:"query,omitempty"`
-	Params         []Param           `json:"params,omitempty"`
-	Scope          string            `json:"scope,omitempty"`
-	Heartbeat      caddy.Duration    `json:"heartbeat,omitempty"`
-	Debounce       caddy.Duration    `json:"debounce,omitempty"`
-	Distinct       *bool             `json:"distinct,omitempty"`
-	MaxSubscribers int               `json:"max_subscribers,omitempty"`
-	MaxGroups      int               `json:"max_groups,omitempty"`
-	WriteTimeout   caddy.Duration    `json:"write_timeout,omitempty"`
-	MaxDuration    *caddy.Duration   `json:"max_duration,omitempty"`
-	Transaction    TransactionConfig `json:"transaction,omitempty"`
-	app            *App
-	logger         *zap.Logger
-}
-
-func (SSEHandler) CaddyModule() caddy.ModuleInfo {
-	return caddy.ModuleInfo{ID: "http.handlers.sql_sse", New: func() caddy.Module { return new(SSEHandler) }}
-}
-func (h *SSEHandler) Validate() error {
-	if strings.TrimSpace(h.Query) == "" {
-		return errors.New("query is required")
+func (h *SQLInputHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	r, state := ensureSQLRequestState(r)
+	if h.app == nil {
+		setSQLError(r, state, "service_unavailable")
+		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("service_unavailable"))
 	}
-	if err := validateSQL(h.Query); err != nil {
-		return err
-	}
-	for _, p := range h.Params {
-		if err := validateParam(p); err != nil {
-			return err
-		}
-	}
-	if h.Scope != "" && h.Scope != "private" && h.Scope != "shared" {
-		return errors.New("scope must be private or shared")
-	}
-	for name, value := range map[string]time.Duration{"heartbeat": time.Duration(h.Heartbeat), "debounce": time.Duration(h.Debounce), "write_timeout": time.Duration(h.WriteTimeout)} {
-		if value < 0 {
-			return fmt.Errorf("%s cannot be negative", name)
-		}
-	}
-	if h.MaxDuration != nil && *h.MaxDuration <= 0 {
-		return errors.New("max_duration must be positive")
-	}
-	if h.MaxSubscribers < 0 || h.MaxGroups < 0 {
-		return errors.New("subscriber and group limits cannot be negative")
-	}
-	if err := h.Transaction.validate(); err != nil {
-		return err
-	}
-	return nil
-}
-func (h *SSEHandler) Provision(ctx caddy.Context) error {
-	if err := h.Validate(); err != nil {
-		return err
-	}
-	mod, err := ctx.AppIfConfigured(appModuleID)
-	if err != nil {
-		return fmt.Errorf("sql_sse handler requires the postgres global option: %w", err)
-	}
-	a, ok := mod.(*App)
+	schema, ok := h.app.Model(h.Model)
 	if !ok {
-		return fmt.Errorf("%s app has unexpected type %T", appModuleID, mod)
+		setSQLError(r, state, "invalid_model")
+		return caddyhttp.Error(http.StatusInternalServerError, errors.New("invalid_model"))
 	}
-	h.app = a
-	h.logger = ctx.Logger().Named("sql_sse")
-	return nil
-}
-func (h *SSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler) error {
-	if r.Method != http.MethodGet {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", requestID(r))
-		return nil
+	state.mu.RLock()
+	_, duplicateName := state.inputs[h.Name]
+	state.mu.RUnlock()
+	if duplicateName {
+		setSQLError(r, state, "duplicate_input_name")
+		return caddyhttp.Error(http.StatusInternalServerError, errors.New("duplicate_input_name"))
 	}
-	if h.app.scheduler == nil || h.app.pool == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "database_unavailable", requestID(r))
-		return nil
-	}
-	args, err := params.Resolve(r, h.Params, func(name string) (any, bool) {
-		if repl, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer); ok {
-			return repl.Get(name)
-		}
-		return nil, false
-	})
+	values, err := state.sources.ResolveModel(r, schema, h.Binds, requestPlaceholder(r))
 	if err != nil {
-		status, code := http.StatusBadRequest, "invalid_parameter"
+		status, code := http.StatusBadRequest, "invalid_input"
 		if errors.Is(err, params.ErrBodyTooLarge) {
 			status, code = http.StatusRequestEntityTooLarge, "request_too_large"
 		}
-		writeJSONError(w, status, code, requestID(r))
+		setSQLError(r, state, code)
+		return caddyhttp.Error(status, errors.New(code))
+	}
+	if err := state.sources.SetInput(h.Name, values); err != nil {
+		setSQLError(r, state, "invalid_input")
+		return caddyhttp.Error(http.StatusInternalServerError, errors.New("invalid_input"))
+	}
+	state.mu.Lock()
+	state.inputs[h.Name] = sqlInputValue{Values: values, Model: schema}
+	state.mu.Unlock()
+	if next == nil {
 		return nil
 	}
-	refresh := func(ctx context.Context) ([]byte, error) {
-		tx := h.Transaction
-		tx.ReadOnly = true
-		tx.Retries = 0
-		return transaction.Execute(ctx, h.app.pool, tx.options(), h.Query, args, "rows")
+	return next.ServeHTTP(w, r)
+}
+
+type SQLBind struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
+	Type   string `json:"type,omitempty"`
+}
+
+type InvalidationSpec struct {
+	Resource string           `json:"resource"`
+	All      bool             `json:"all,omitempty"`
+	Keys     []params.Binding `json:"keys,omitempty"`
+}
+
+type SQLQueryHandler struct {
+	Name        string             `json:"name"`
+	Database    string             `json:"database,omitempty"`
+	Query       string             `json:"query,omitempty"`
+	File        string             `json:"file,omitempty"`
+	Binds       []SQLBind          `json:"bind,omitempty"`
+	Identifiers []SQLIdentifier    `json:"identifiers,omitempty"`
+	ResultMode  string             `json:"result,omitempty"`
+	Model       string             `json:"model,omitempty"`
+	Expose      []string           `json:"expose,omitempty"`
+	Invalidate  []InvalidationSpec `json:"invalidate,omitempty"`
+	Timeout     caddy.Duration     `json:"timeout,omitempty"`
+	Retries     int                `json:"retries,omitempty"`
+	app         *App
+	query       string
+	schema      *model.Model
+}
+
+func (SQLQueryHandler) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{ID: "http.handlers.sql_query", New: func() caddy.Module { return new(SQLQueryHandler) }}
+}
+
+func (h *SQLQueryHandler) Validate() error {
+	if !modelNamePattern.MatchString(h.Name) {
+		return errors.New("sql_query requires a valid result name")
 	}
-	distinct := true
-	if h.Distinct != nil {
-		distinct = *h.Distinct
+	if h.Database != "" && !modelNamePattern.MatchString(h.Database) {
+		return errors.New("sql_query has an invalid database name")
 	}
-	limits := registry.EndpointLimits{MaxSubscribers: h.MaxSubscribers, MaxGroups: h.MaxGroups, Distinct: distinct, Debounce: time.Duration(h.Debounce)}
-	sub, snapshot, err := h.app.scheduler.Subscribe(r.Context(), r.Host, r.URL.Path, h.Scope, args, refresh, limits)
+	if (strings.TrimSpace(h.Query) == "") == (strings.TrimSpace(h.File) == "") {
+		return errors.New("sql_query requires exactly one of query and file")
+	}
+	if h.File != "" && !filepath.IsAbs(h.File) {
+		return errors.New("sql_query file must be an absolute path")
+	}
+	switch h.ResultMode {
+	case "rows", "row", "scalar", "none":
+	default:
+		return errors.New("sql_query result must be rows, row, scalar, or none")
+	}
+	if h.Timeout < 0 {
+		return errors.New("sql_query timeout cannot be negative")
+	}
+	if h.Retries < 0 || h.Retries > 5 {
+		return errors.New("sql_query retries must be between zero and five")
+	}
+	if err := validateSQLIdentifierDefinitions(h.Identifiers); err != nil {
+		return fmt.Errorf("sql_query identifier contract: %w", err)
+	}
+	seen := make(map[string]bool, len(h.Binds))
+	for _, bind := range h.Binds {
+		if !validFieldName(bind.Name) || seen[bind.Name] {
+			return fmt.Errorf("sql_query has invalid or duplicate bind %q", bind.Name)
+		}
+		if err := params.ValidateSource(bind.Source); err != nil {
+			return err
+		}
+		if bind.Type != "" && !model.SupportedType(bind.Type) {
+			return fmt.Errorf("sql_query bind %q has unsupported type %q", bind.Name, bind.Type)
+		}
+		if bind.Type == "" && !strings.HasPrefix(bind.Source, "input.") && !strings.HasPrefix(bind.Source, "result.") {
+			return fmt.Errorf("sql_query bind %q requires a type for non-model source", bind.Name)
+		}
+		seen[bind.Name] = true
+	}
+	seenExpose := make(map[string]bool, len(h.Expose))
+	for _, name := range h.Expose {
+		if !validFieldName(name) || seenExpose[name] {
+			return fmt.Errorf("sql_query has invalid or duplicate exposed field %q", name)
+		}
+		seenExpose[name] = true
+	}
+	return nil
+}
+
+func (h *SQLQueryHandler) Provision(ctx caddy.Context) error {
+	if err := h.Validate(); err != nil {
+		return err
+	}
+	app, err := configuredApp(ctx)
 	if err != nil {
-		status, code := httpStatus(err), errorCode(err)
-		if h.logger != nil {
-			h.logger.Warn("SSE initial snapshot failed", zap.String("request_id", requestID(r)), zap.String("endpoint", r.URL.Path), zap.String("sqlstate", sqlState(err)))
+		return err
+	}
+	if h.Database != "" {
+		if _, ok := app.Databases[h.Database]; !ok {
+			return fmt.Errorf("sql_query %q references unknown database %q", h.Name, h.Database)
 		}
-		writeJSONError(w, status, code, requestID(r))
+	}
+	query := h.Query
+	if h.File != "" {
+		info, err := os.Stat(h.File)
+		if err != nil {
+			return fmt.Errorf("sql_query %q file is unavailable", h.Name)
+		}
+		if !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return fmt.Errorf("sql_query %q file must be a regular file no larger than 1 MiB", h.Name)
+		}
+		data, err := os.ReadFile(h.File)
+		if err != nil {
+			return fmt.Errorf("sql_query %q file is unavailable", h.Name)
+		}
+		query = string(data)
+	}
+	compiledQuery, err := validateSQLIdentifiers(query, h.Identifiers)
+	if err != nil {
+		return fmt.Errorf("sql_query %q identifier contract: %w", h.Name, err)
+	}
+	if err := configValidateQuery(compiledQuery); err != nil {
+		return fmt.Errorf("sql_query %q: %w", h.Name, err)
+	}
+	if h.Model != "" {
+		schema, ok := app.Model(h.Model)
+		if !ok {
+			return fmt.Errorf("sql_query %q references unknown model %q", h.Name, h.Model)
+		}
+		h.schema = &schema
+	}
+	values := make(map[string]any, len(h.Binds))
+	for _, bind := range h.Binds {
+		values[bind.Name] = nil
+	}
+	driver := "postgres"
+	if h.Database != "" {
+		driver = app.Databases[h.Database].Driver
+	}
+	if _, _, err := database.RewriteNamedParameters(compiledQuery, driver, values); err != nil {
+		return fmt.Errorf("sql_query %q bind contract: %w", h.Name, err)
+	}
+	for _, expose := range h.Expose {
+		if h.ResultMode != "row" && h.ResultMode != "scalar" {
+			return fmt.Errorf("sql_query %q can expose fields only for row or scalar results", h.Name)
+		}
+		if h.schema == nil {
+			return fmt.Errorf("sql_query %q expose requires a result model", h.Name)
+		}
+		field, ok := findModelField(*h.schema, expose)
+		if !ok || field.Type == "json" {
+			return fmt.Errorf("sql_query %q cannot expose field %q", h.Name, expose)
+		}
+	}
+	if err := h.validateInvalidations(app); err != nil {
+		return fmt.Errorf("sql_query %q: %w", h.Name, err)
+	}
+	h.app = app
+	h.query = query
+	return nil
+}
+
+func (h *SQLQueryHandler) validateInvalidations(app *App) error {
+	for _, invalidation := range h.Invalidate {
+		resource, ok := app.Resources[invalidation.Resource]
+		if !ok {
+			return fmt.Errorf("unknown resource %q", invalidation.Resource)
+		}
+		if invalidation.All {
+			if len(invalidation.Keys) != 0 {
+				return errors.New("resource all invalidation cannot include keys")
+			}
+			continue
+		}
+		if len(invalidation.Keys) != len(resource.Keys) {
+			return fmt.Errorf("resource %q invalidation requires all keys", invalidation.Resource)
+		}
+		seen := map[string]bool{}
+		for _, key := range invalidation.Keys {
+			if seen[key.Field] {
+				return fmt.Errorf("resource %q key %q is duplicated", invalidation.Resource, key.Field)
+			}
+			seen[key.Field] = true
+			if err := params.ValidateSource(key.Source); err != nil {
+				return err
+			}
+			found := false
+			for _, def := range resource.Keys {
+				if def.Name == key.Field {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("resource %q has no key %q", invalidation.Resource, key.Field)
+			}
+		}
+	}
+	return nil
+}
+
+func (h *SQLQueryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	r, state := ensureSQLRequestState(r)
+	if h.app == nil {
+		setSQLError(r, state, "service_unavailable")
+		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("service_unavailable"))
+	}
+	databaseName := h.Database
+	if state.transaction != nil {
+		if databaseName != "" && databaseName != state.transactionDB {
+			setSQLError(r, state, "database_mismatch")
+			return caddyhttp.Error(http.StatusInternalServerError, errors.New("database_mismatch"))
+		}
+		databaseName = state.transactionDB
+	} else if databaseName == "" {
+		state.mu.RLock()
+		databaseName = state.cacheDatabase
+		state.mu.RUnlock()
+	}
+	config, ok := h.app.Databases[databaseName]
+	db := h.app.Database(databaseName)
+	if !ok || db == nil {
+		setSQLError(r, state, "database_unavailable")
+		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("database_unavailable"))
+	}
+	state.mu.RLock()
+	_, duplicateName := state.results[h.Name]
+	state.mu.RUnlock()
+	if duplicateName {
+		setSQLError(r, state, "duplicate_result_name")
+		return caddyhttp.Error(http.StatusInternalServerError, errors.New("duplicate_result_name"))
+	}
+	binds, err := h.resolveBinds(r, state)
+	if err != nil {
+		setSQLError(r, state, "invalid_parameter")
+		return caddyhttp.Error(http.StatusBadRequest, errors.New("invalid_parameter"))
+	}
+	query := h.query
+	if query == "" {
+		query = h.Query
+	}
+	query, _, err = resolveSQLIdentifiers(query, h.Identifiers, r, state, requestPlaceholder(r))
+	if err != nil {
+		setSQLError(r, state, "invalid_identifier")
+		return caddyhttp.Error(http.StatusBadRequest, errors.New("invalid_identifier"))
+	}
+	timeout := time.Duration(h.Timeout)
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	ownTransaction := state.transaction == nil
+	if !ownTransaction && h.Retries != 0 {
+		setSQLError(r, state, "invalid_query_configuration")
+		return caddyhttp.Error(http.StatusInternalServerError, errors.New("invalid_query_configuration"))
+	}
+	var schema *model.Model
+	if h.schema != nil {
+		schema = h.schema
+	} else if h.Model != "" {
+		if resolved, exists := h.app.Model(h.Model); exists {
+			schema = &resolved
+		} else {
+			setSQLError(r, state, "invalid_model")
+			return caddyhttp.Error(http.StatusInternalServerError, errors.New("invalid_model"))
+		}
+	}
+	var invals []resourceInvalidation
+	attempt := func() error {
+		runner := executor.Runner(db)
+		var tx *sql.Tx
+		if ownTransaction {
+			tx, err = db.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			runner = tx
+		} else {
+			runner = state.transaction
+		}
+		queryResult, executeErr := executor.Execute(ctx, runner, config.Driver, query, binds, h.ResultMode, schema)
+		if executeErr != nil {
+			if ownTransaction {
+				_ = tx.Rollback()
+			}
+			return executeErr
+		}
+		if storeErr := h.storeResult(r, state, queryResult); storeErr != nil {
+			if ownTransaction {
+				_ = tx.Rollback()
+			}
+			return storeErr
+		}
+		invals, err = h.resolveInvalidations(r, state)
+		if err != nil {
+			if ownTransaction {
+				_ = tx.Rollback()
+			}
+			return err
+		}
+		if ownTransaction {
+			if commitErr := tx.Commit(); commitErr != nil {
+				if executor.IsRetryableError(commitErr) {
+					_ = tx.Rollback()
+					return commitErr
+				}
+				for i := range invals {
+					invals[i].All = true
+					invals[i].Keys = nil
+				}
+				h.app.applyInvalidations(r, databaseName, invals)
+				return errCommitOutcomeUnknown
+			}
+			h.app.applyInvalidations(r, databaseName, invals)
+		} else if len(invals) > 0 {
+			state.mu.Lock()
+			state.invalidations = append(state.invalidations, invals...)
+			state.mu.Unlock()
+		}
 		return nil
 	}
-	defer sub.Close()
-	flusher, ok := w.(http.Flusher)
+	resetResult := func() { h.clearResult(r, state) }
+	if ownTransaction {
+		err = runSQLWithRetries(ctx, h.Retries, attempt, resetResult, func() {
+			if h.app.metrics != nil {
+				h.app.metrics.RecordRetry()
+			}
+		})
+	} else {
+		err = attempt()
+	}
+	if errors.Is(err, errCommitOutcomeUnknown) {
+		setSQLError(r, state, "commit_outcome_unknown")
+		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("commit_outcome_unknown"))
+	}
+	if err != nil {
+		status, code := queryError(err)
+		setSQLError(r, state, code)
+		return caddyhttp.Error(status, errors.New(code))
+	}
+	if next == nil {
+		return nil
+	}
+	return next.ServeHTTP(w, r)
+}
+
+func (h *SQLQueryHandler) resolveBinds(r *http.Request, state *sqlRequestState) (map[string]any, error) {
+	values := make(map[string]any, len(h.Binds))
+	for _, bind := range h.Binds {
+		value, found, err := state.sources.ResolveValue(r, bind.Source, requestPlaceholder(r))
+		if err != nil || !found {
+			return nil, errors.New("required SQL bind is missing")
+		}
+		if strings.HasPrefix(bind.Source, "input.") {
+			parts := strings.Split(bind.Source, ".")
+			input, ok := state.inputs[parts[1]]
+			if !ok {
+				return nil, errors.New("referenced input is unavailable")
+			}
+			field, ok := findModelField(input.Model, parts[2])
+			if !ok {
+				return nil, errors.New("referenced input field is unavailable")
+			}
+			if bind.Type != "" && bind.Type != field.Type {
+				return nil, errors.New("SQL bind type does not match model field")
+			}
+			if bind.Type != "" {
+				value, err = field.Convert(value)
+				if err != nil {
+					return nil, err
+				}
+			}
+		} else if bind.Type != "" {
+			value, err = (model.Field{Type: bind.Type}).Convert(value)
+			if err != nil {
+				return nil, err
+			}
+		}
+		values[bind.Name] = value
+	}
+	return values, nil
+}
+
+func (h *SQLQueryHandler) storeResult(r *http.Request, state *sqlRequestState, queryResult executor.Result) error {
+	state.mu.Lock()
+	state.results[h.Name] = queryResult
+	if h.schema != nil {
+		state.resultModels[h.Name] = *h.schema
+	}
+	state.mu.Unlock()
+	refs := map[string]any{}
+	switch value := queryResult.Value.(type) {
+	case map[string]any:
+		for key, fieldValue := range value {
+			refs[key] = fieldValue
+		}
+	case nil:
+	case any:
+		if queryResult.Shape == "scalar" {
+			refs["value"] = value
+		}
+	}
+	if err := state.sources.SetResult(h.Name, refs); err != nil {
+		return err
+	}
+	setSQLVar(r, "sql."+h.Name+".row_count", queryResult.RowCount)
+	setSQLVar(r, "sql."+h.Name+".ok", true)
+	if len(queryResult.JSON) > 0 {
+		setSQLVar(r, "sql."+h.Name+".json", string(queryResult.JSON))
+	} else {
+		setSQLVar(r, "sql."+h.Name+".json", nil)
+	}
+	for _, expose := range h.Expose {
+		if value, ok := refs[expose]; ok {
+			setSQLVar(r, "sql."+h.Name+".field."+expose, value)
+		}
+	}
+	return nil
+}
+
+func (h *SQLQueryHandler) clearResult(r *http.Request, state *sqlRequestState) {
+	state.mu.Lock()
+	delete(state.results, h.Name)
+	delete(state.resultModels, h.Name)
+	state.mu.Unlock()
+	state.sources.DeleteResult(h.Name)
+	for _, suffix := range []string{"row_count", "ok", "json"} {
+		deleteSQLVar(r, "sql."+h.Name+"."+suffix)
+	}
+	for _, expose := range h.Expose {
+		deleteSQLVar(r, "sql."+h.Name+".field."+expose)
+	}
+}
+
+func deleteSQLVar(r *http.Request, name string) {
+	if vars, ok := r.Context().Value(caddyhttp.VarsCtxKey).(map[string]any); ok {
+		delete(vars, name)
+	}
+	if replacer, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer); ok {
+		replacer.Delete("http.vars." + name)
+	}
+}
+
+func (h *SQLQueryHandler) resolveInvalidations(r *http.Request, state *sqlRequestState) ([]resourceInvalidation, error) {
+	resolved := make([]resourceInvalidation, 0, len(h.Invalidate))
+	for _, spec := range h.Invalidate {
+		invalidation := resourceInvalidation{Resource: spec.Resource, All: spec.All}
+		if !spec.All {
+			invalidation.Keys = make(map[string]any, len(spec.Keys))
+			for _, key := range spec.Keys {
+				value, ok, err := state.sources.ResolveValue(r, key.Source, requestPlaceholder(r))
+				if err != nil || !ok {
+					return nil, errors.New("resource invalidation key is missing")
+				}
+				invalidation.Keys[key.Field] = value
+			}
+		}
+		resolved = append(resolved, invalidation)
+	}
+	return resolved, nil
+}
+
+func configuredApp(ctx caddy.Context) (*App, error) {
+	mod, err := ctx.AppIfConfigured(appModuleID)
+	if err != nil {
+		return nil, fmt.Errorf("handler requires the reactive_sql global option: %w", err)
+	}
+	app, ok := mod.(*App)
 	if !ok {
-		writeJSONError(w, http.StatusInternalServerError, "streaming_unsupported", requestID(r))
-		return nil
+		return nil, fmt.Errorf("%s app has unexpected type %T", appModuleID, mod)
 	}
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	if !h.writeStream(w, flusher, Event{Kind: "snapshot", Data: snapshot}) {
-		return nil
-	}
-	heartbeat := time.Duration(h.Heartbeat)
-	if heartbeat <= 0 {
-		heartbeat = 30 * time.Second
-	}
-	ticker := time.NewTicker(heartbeat)
-	defer ticker.Stop()
-	duration := 5 * time.Minute
-	if h.MaxDuration != nil {
-		duration = time.Duration(*h.MaxDuration)
-	}
-	limit := time.NewTimer(duration)
-	defer limit.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return nil
-		case <-limit.C:
-			return nil
-		case <-ticker.C:
-			if !h.writeHeartbeat(w, flusher) {
-				return nil
-			}
-		case event, open := <-sub.Events():
-			if !open {
-				return nil
-			}
-			if event.Kind == "error" {
-				if event.Code == "42501" {
-					return nil
-				}
-				if !h.writeStream(w, flusher, Event{Kind: "error", Data: []byte(`{"error":{"code":"refresh_failed","message":"Snapshot refresh failed"}}`)}) {
-					return nil
-				}
-				continue
-			}
-			if !h.writeStream(w, flusher, event) {
-				return nil
-			}
+	return app, nil
+}
+
+func validateModelBindings(schema model.Model, bindings []params.Binding) error {
+	seen := make(map[string]bool, len(bindings))
+	for _, binding := range bindings {
+		field, ok := findModelField(schema, binding.Field)
+		if !ok {
+			return fmt.Errorf("unknown model field %q", binding.Field)
 		}
+		if seen[binding.Field] {
+			return fmt.Errorf("field %q is bound more than once", binding.Field)
+		}
+		if err := params.ValidateSource(binding.Source); err != nil {
+			return err
+		}
+		_ = field
+		seen[binding.Field] = true
+	}
+	for _, field := range schema.Fields {
+		if field.Required && len(field.Default) == 0 && !seen[field.Name] {
+			return fmt.Errorf("required field %q has no source or default", field.Name)
+		}
+	}
+	return nil
+}
+
+func configValidateQuery(query string) error { return config.ValidateSQL(query) }
+
+func requestPlaceholder(r *http.Request) params.Placeholder {
+	return func(name string) (any, bool) {
+		if replacer, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer); ok {
+			return replacer.Get(name)
+		}
+		return nil, false
 	}
 }
 
-type jsonError struct {
-	Error jsonErrorBody `json:"error"`
-}
-type jsonErrorBody struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	RequestID string `json:"request_id"`
-}
-
-func writeJSONError(w http.ResponseWriter, status int, code, id string) {
-	message := http.StatusText(status)
-	if message == "" {
-		message = "Request failed"
+func queryError(err error) (int, string) {
+	switch {
+	case errors.Is(err, executor.ErrNotFound):
+		return http.StatusNotFound, "not_found"
+	case errors.Is(err, executor.ErrLimit):
+		return http.StatusInternalServerError, "result_limit_exceeded"
+	case errors.Is(err, executor.ErrContract):
+		return http.StatusInternalServerError, "result_contract_error"
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "sql_timeout"
 	}
-	data, _ := json.Marshal(jsonError{Error: jsonErrorBody{Code: code, Message: message, RequestID: id}})
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
-}
-func requestID(r *http.Request) string {
-	if repl, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer); ok {
-		if v, found := repl.Get("http.request.uuid"); found {
-			if s, ok := v.(string); ok {
-				return s
-			}
-		}
-	}
-	return "unknown"
-}
-func httpStatus(err error) int {
-	if errors.Is(err, transaction.ErrCommitUnknown) {
-		return http.StatusServiceUnavailable
-	}
-	if errors.Is(err, registry.ErrLimit) {
-		return http.StatusTooManyRequests
-	}
-	if errors.Is(err, registry.ErrStopped) {
-		return http.StatusServiceUnavailable
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return http.StatusGatewayTimeout
-	}
-	if errors.Is(err, result.ErrNotFound) {
-		return http.StatusNotFound
-	}
-	var pgerr *pgconn.PgError
-	if errors.As(err, &pgerr) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
 		switch {
-		case pgerr.Code == "57014":
-			return http.StatusGatewayTimeout
-		case pgerr.Code == "42501":
-			return http.StatusForbidden
-		case pgerr.Code == "23505":
-			return http.StatusConflict
-		case pgerr.Code == "40001" || pgerr.Code == "40P01":
-			return http.StatusConflict
-		case strings.HasPrefix(pgerr.Code, "23"):
-			return http.StatusUnprocessableEntity
-		default:
-			return http.StatusInternalServerError
+		case pgErr.Code == "42501":
+			return http.StatusForbidden, "database_forbidden"
+		case pgErr.Code == "23505":
+			return http.StatusConflict, "constraint_conflict"
+		case strings.HasPrefix(pgErr.Code, "23"):
+			return http.StatusUnprocessableEntity, "constraint_violation"
+		case pgErr.Code == "57014":
+			return http.StatusGatewayTimeout, "sql_timeout"
+		case pgErr.Code == "40001", pgErr.Code == "40P01":
+			return http.StatusConflict, "database_conflict"
 		}
 	}
-	var connectErr *pgconn.ConnectError
-	if errors.As(err, &connectErr) {
-		return http.StatusServiceUnavailable
-	}
-	var neterr net.Error
-	if errors.As(err, &neterr) {
-		return http.StatusServiceUnavailable
-	}
-	return http.StatusInternalServerError
-}
-func errorCode(err error) string {
-	if errors.Is(err, transaction.ErrCommitUnknown) {
-		return "commit_outcome_unknown"
-	}
-	if errors.Is(err, registry.ErrLimit) {
-		return "subscription_limit_exceeded"
-	}
-	if errors.Is(err, registry.ErrStopped) {
-		return "service_unavailable"
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "sql_timeout"
-	}
-	if errors.Is(err, result.ErrNotFound) {
-		return "not_found"
-	}
-	var pgerr *pgconn.PgError
-	if errors.As(err, &pgerr) {
-		return "database_error"
-	}
-	var connectErr *pgconn.ConnectError
-	if errors.As(err, &connectErr) {
-		return "database_unavailable"
-	}
-	var neterr net.Error
-	if errors.As(err, &neterr) {
-		return "database_unavailable"
-	}
-	return "internal_error"
-}
-func sqlState(err error) string {
-	var pgerr *pgconn.PgError
-	if errors.As(err, &pgerr) {
-		return pgerr.Code
-	}
-	return ""
-}
-func unique(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	out := make([]string, 0, len(values))
-	for _, v := range values {
-		if _, ok := seen[v]; !ok {
-			seen[v] = struct{}{}
-			out = append(out, v)
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) {
+		switch coded.Code() & 0xff {
+		case 19:
+			return http.StatusUnprocessableEntity, "constraint_violation"
+		case 5, 6:
+			return http.StatusConflict, "database_busy"
+		case 8:
+			return http.StatusForbidden, "database_forbidden"
 		}
 	}
-	return out
-}
-func writeSSE(w http.ResponseWriter, flusher http.Flusher, event Event, timeout time.Duration) bool {
-	if timeout > 0 {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout))
+	var netErr interface{ Timeout() bool }
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return http.StatusGatewayTimeout, "database_timeout"
 	}
-	if event.Kind != "" {
-		if _, err := fmt.Fprintf(w, "event: %s\n", event.Kind); err != nil {
+	return http.StatusInternalServerError, "database_error"
+}
+
+func findModelField(schema model.Model, name string) (model.Field, bool) {
+	for _, field := range schema.Fields {
+		if field.Name == name {
+			return field, true
+		}
+	}
+	return model.Field{}, false
+}
+
+func validFieldName(value string) bool {
+	if value == "" || !(value[0] == '_' || value[0] >= 'A' && value[0] <= 'Z' || value[0] >= 'a' && value[0] <= 'z') {
+		return false
+	}
+	for i := 1; i < len(value); i++ {
+		c := value[i]
+		if !(c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
 			return false
 		}
 	}
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", event.Data); err != nil {
-		return false
-	}
-	flusher.Flush()
-	return true
-}
-func writeHeartbeat(w http.ResponseWriter, flusher http.Flusher, timeout time.Duration) bool {
-	if timeout > 0 {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout))
-	}
-	if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
-		return false
-	}
-	flusher.Flush()
 	return true
 }
 
-var _ caddy.Provisioner = (*SQLHandler)(nil)
-var _ caddy.Validator = (*SQLHandler)(nil)
-var _ caddy.Provisioner = (*SSEHandler)(nil)
-var _ caddy.Validator = (*SSEHandler)(nil)
-var _ caddyhttp.MiddlewareHandler = (*SQLHandler)(nil)
-var _ caddyhttp.MiddlewareHandler = (*SSEHandler)(nil)
-
-func validateSQL(query string) error { return config.ValidateSQL(query) }
-func validateParam(param Param) error {
-	return config.ValidateParam(param.Source, param.Type, param.Optional)
-}
-func staticPath(path string) bool { return config.StaticPath(path) }
-
-func (h *SSEHandler) writeStream(w http.ResponseWriter, flusher http.Flusher, event Event) bool {
-	if writeSSE(w, flusher, event, h.writeTimeoutDuration()) {
-		return true
-	}
-	if h.app != nil && h.app.metrics != nil {
-		h.app.metrics.RecordSlowClient()
-	}
-	return false
-}
-func (h *SSEHandler) writeHeartbeat(w http.ResponseWriter, flusher http.Flusher) bool {
-	if writeHeartbeat(w, flusher, h.writeTimeoutDuration()) {
-		return true
-	}
-	if h.app != nil && h.app.metrics != nil {
-		h.app.metrics.RecordSlowClient()
-	}
-	return false
-}
-
-func (h *SSEHandler) writeTimeoutDuration() time.Duration {
-	if h.WriteTimeout <= 0 {
-		return 10 * time.Second
-	}
-	return time.Duration(h.WriteTimeout)
-}
+var _ caddy.Validator = (*SQLInputHandler)(nil)
+var _ caddy.Provisioner = (*SQLInputHandler)(nil)
+var _ caddy.Validator = (*SQLQueryHandler)(nil)
+var _ caddy.Provisioner = (*SQLQueryHandler)(nil)
+var _ caddyhttp.MiddlewareHandler = (*SQLInputHandler)(nil)
+var _ caddyhttp.MiddlewareHandler = (*SQLQueryHandler)(nil)

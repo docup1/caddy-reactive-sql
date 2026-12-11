@@ -259,6 +259,8 @@ func validType(typ string) bool {
 	}
 }
 
+func SupportedType(typ string) bool { return validType(typ) }
+
 func convert(typ string, raw any) (any, error) {
 	switch typ {
 	case "text":

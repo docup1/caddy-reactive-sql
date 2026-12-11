@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -287,6 +288,22 @@ func TestEndpointLimitsApplyAcrossGroups(t *testing.T) {
 	defer b.Close()
 	if _, _, err = s.Subscribe(context.Background(), "a", "/events", "shared", []any{3}, refresh, limits); err != ErrLimit {
 		t.Fatalf("third subscriber error=%v want limit", err)
+	}
+}
+
+func TestEndpointLimitsSpanResourceSpecificPaths(t *testing.T) {
+	s := New(Options{Workers: 2})
+	defer s.Stop()
+	refresh := func(context.Context) ([]byte, error) { return []byte(`[]`), nil }
+	limits := EndpointLimits{MaxSubscribers: 1, MaxGroups: 10, EndpointKey: "sql-sse-handler-1"}
+	sub, _, err := s.Subscribe(context.Background(), "a", "/resource/id-1", "shared", []any{"id-1"}, refresh, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	_, _, err = s.Subscribe(context.Background(), "a", "/resource/id-2", "shared", []any{"id-2"}, refresh, limits)
+	if !errors.Is(err, ErrLimit) {
+		t.Fatalf("second resource group error=%v, want ErrLimit", err)
 	}
 }
 

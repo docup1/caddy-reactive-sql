@@ -16,6 +16,10 @@ import (
 
 const MaxJSONBodyBytes = 1 << 20
 
+var ErrBodyTooLarge = errors.New("request body too large")
+
+type Placeholder func(string) (any, bool)
+
 type Binding struct {
 	Field  string `json:"field"`
 	Source string `json:"source"`
@@ -76,6 +80,15 @@ func (s *SourceContext) Result(name string) (map[string]any, bool) {
 	return cloneValues(values), ok
 }
 
+func (s *SourceContext) DeleteResult(name string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.results, name)
+	s.mu.Unlock()
+}
+
 func (s *SourceContext) ResolveModel(r *http.Request, schema model.Model, bindings []Binding, placeholder Placeholder) (map[string]any, error) {
 	if s == nil {
 		return nil, errors.New("request source context is missing")
@@ -106,6 +119,16 @@ func (s *SourceContext) ResolveModel(r *http.Request, schema model.Model, bindin
 		}
 	}
 	return schema.Normalize(provided)
+}
+
+func (s *SourceContext) ResolveValue(r *http.Request, source string, placeholder Placeholder) (any, bool, error) {
+	if s == nil {
+		return nil, false, errors.New("request source context is missing")
+	}
+	if err := ValidateSource(source); err != nil {
+		return nil, false, err
+	}
+	return s.resolve(r, source, placeholder)
 }
 
 func ValidateSource(source string) error {
