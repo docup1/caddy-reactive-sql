@@ -144,8 +144,8 @@ func Execute(ctx context.Context, runner Runner, driver, query string, bindings 
 		}
 		seen[name] = true
 	}
-	var typedRows []map[string]any
-	var wireRows []map[string]any
+	typedRows := make([]map[string]any, 0)
+	wireRows := make([]map[string]any, 0)
 	for rows.Next() {
 		if len(typedRows) >= MaxRows {
 			return output, ErrLimit

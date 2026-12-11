@@ -42,6 +42,22 @@ func TestExecuteSQLiteRowsUsesModelAndPreservesWireTypes(t *testing.T) {
 	}
 }
 
+func TestExecuteRowsWithNoMatchesReturnsEmptyArray(t *testing.T) {
+	db := testSQLite(t)
+	schema := model.Model{Name: "value", Fields: []model.Field{{Name: "value", Type: "int64", Required: true}}}
+	got, err := Execute(context.Background(), db, "sqlite", `SELECT 1 AS value WHERE 0`, nil, "rows", &schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, ok := got.Value.([]map[string]any)
+	if !ok || rows == nil || len(rows) != 0 {
+		t.Fatalf("typed result=%#v, want a non-nil empty rows slice", got.Value)
+	}
+	if got.RowCount != 0 || string(got.JSON) != `[]` {
+		t.Fatalf("rows=%d JSON=%s, want zero rows and []", got.RowCount, got.JSON)
+	}
+}
+
 func TestExecuteEnforcesShapesAndSQLiteModelRequirement(t *testing.T) {
 	db := testSQLite(t)
 	schema := model.Model{Name: "value", Fields: []model.Field{{Name: "value", Type: "int64", Required: true}}}

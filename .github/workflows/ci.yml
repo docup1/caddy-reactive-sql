@@ -21,6 +21,15 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Agent Skills validator
+        run: >-
+          python -m pip install
+          "git+https://github.com/agentskills/agentskills.git@83021e2be457a9b6679148719c1f6074f0ad975e#subdirectory=skills-ref"
+
       - name: Check Go formatting
         run: |
           unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
@@ -48,6 +57,15 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Agent Skills validator
+        run: >-
+          python -m pip install
+          "git+https://github.com/agentskills/agentskills.git@83021e2be457a9b6679148719c1f6074f0ad975e#subdirectory=skills-ref"
 
       - name: Install xcaddy
         run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
@@ -84,9 +102,13 @@ jobs:
               caddy BUILDINFO.txt LICENSE
           done
 
+          module_version="$(go list -m -f '{{.Version}}' "github.com/docup1/caddy-reactive-sql@${GITHUB_SHA}")"
+          CADDY_VERSION=2.10.2 bash tests/skill_release_test.sh "sha-${GITHUB_SHA}" "$module_version"
+          skills-ref validate dist/skill-package/reactive-sql-gateway
+
           (
             cd dist
-            sha256sum caddy-reactive-sql_*.tar.gz > SHA256SUMS
+            sha256sum caddy-reactive-sql_*.tar.gz reactive-sql-gateway-skill_*.zip > SHA256SUMS
             sha256sum --check SHA256SUMS
           )
 
@@ -100,10 +122,12 @@ jobs:
           cat > dist/release-notes.md <<EOF
           Automated Caddy build for commit ${GITHUB_SHA}.
 
-          Includes Linux amd64 and arm64 binaries. Verify downloads with SHA256SUMS.
+          Includes Linux amd64 and arm64 binaries plus the portable Agent Skill ZIP.
+          Verify all downloads with SHA256SUMS. The Skill's release pin matches this commit.
           EOF
           gh release create "$tag" \
             dist/caddy-reactive-sql_*.tar.gz \
+            dist/reactive-sql-gateway-skill_*.zip \
             dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
