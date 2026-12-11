@@ -1,0 +1,17 @@
+ARG CADDY_VERSION=2.10.2
+FROM caddy:${CADDY_VERSION}-builder AS builder
+
+ARG CADDY_VERSION
+WORKDIR /src
+
+COPY go.mod go.sum ./
+COPY caddy/ ./caddy/
+COPY internal/ ./internal/
+
+RUN mkdir -p /out && xcaddy build "v${CADDY_VERSION}" \
+    --output /out/caddy \
+    --with github.com/docup1/caddy-reactive-sql/caddy \
+    --replace github.com/docup1/caddy-reactive-sql=/src
+
+FROM caddy:${CADDY_VERSION}-alpine
+COPY --from=builder /out/caddy /usr/bin/caddy

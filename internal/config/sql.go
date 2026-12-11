@@ -7,18 +7,6 @@ import (
 	"unicode"
 )
 
-var allowedParamTypes = map[string]bool{"text": true, "bool": true, "int64": true, "numeric": true, "uuid": true, "jsonb": true, "timestamptz": true}
-
-func ValidateParam(source, typ string, optional bool) error {
-	if !allowedParamTypes[typ] {
-		return fmt.Errorf("unsupported parameter type %q", typ)
-	}
-	valid := strings.HasPrefix(source, "body.") && len(source) > 5 || strings.HasPrefix(source, "query.") && len(source) > 6 || strings.HasPrefix(source, "header.") && len(source) > 7 || strings.HasPrefix(source, "cookie.") && len(source) > 7 || strings.HasPrefix(source, "literal.") || strings.HasPrefix(source, "{") && strings.HasSuffix(source, "}") && len(source) > 2
-	if !valid {
-		return fmt.Errorf("invalid parameter source %q", source)
-	}
-	return nil
-}
 func ValidateSQL(query string) error {
 	tokens, semicolons, err := lexSQL(query)
 	if err != nil {
@@ -43,6 +31,32 @@ func ValidateSQL(query string) error {
 			if i > 0 && (strings.EqualFold(tokens[i-1], "create") || strings.EqualFold(tokens[i-1], "into")) {
 				return errors.New("temporary tables are not allowed in pooled request transactions")
 			}
+		}
+	}
+	return nil
+}
+
+// ValidateReadOnlySQL restricts refresh statements to query forms that cannot
+// mutate data. It intentionally rejects ambiguous constructs conservatively.
+func ValidateReadOnlySQL(query string) error {
+	if err := ValidateSQL(query); err != nil {
+		return err
+	}
+	tokens, _, err := lexSQL(query)
+	if err != nil {
+		return err
+	}
+	if len(tokens) == 0 {
+		return errors.New("read-only query is required")
+	}
+	first := strings.ToLower(tokens[0])
+	if first != "select" && first != "values" && first != "with" && first != "explain" {
+		return errors.New("SSE refresh query must be read-only")
+	}
+	for _, token := range tokens {
+		switch strings.ToLower(token) {
+		case "insert", "update", "delete", "merge", "replace", "create", "alter", "drop", "truncate", "grant", "revoke", "vacuum", "attach", "detach", "pragma":
+			return errors.New("SSE refresh query must be read-only")
 		}
 	}
 	return nil

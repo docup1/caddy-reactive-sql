@@ -1,110 +1,112 @@
-name: CI
+name: CI and Release
 
 on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_DB: reactive_sql_test
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: reactive-sql-test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d reactive_sql_test"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 20
-    env:
-      TEST_DATABASE_URL: postgres://postgres:reactive-sql-test@127.0.0.1:5432/reactive_sql_test?sslmode=disable
-      DATABASE_URL: postgres://postgres:reactive-sql-test@127.0.0.1:5432/reactive_sql_test?sslmode=disable
+    name: Test plugin and Caddy integration
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
         with:
-          go-version: '1.25.0'
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
           cache: true
-      - name: Check formatting
-        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
-      - name: Vet
-        run: go vet ./...
-      - name: Unit and PostgreSQL integration tests
-        run: go test -race -count=1 ./...
-      - name: Build Caddy with this module
+
+      - name: Check Go formatting
         run: |
-          go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
-          "$(go env GOPATH)/bin/xcaddy" build v2.10.2 --with github.com/docup1/caddy-reactive-sql=.
-      - name: Adapt and validate example configuration
-        run: |
-          ./caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty > caddy.json
-          ./caddy validate --config caddy.json
-          ./caddy validate --config examples/Caddyfile --adapter caddyfile
-      - name: Reject unknown SSE trigger
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [[ -n "$unformatted" ]]; then
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run tests, vet, and PostgreSQL Caddy smoke test
+        run: make test
+
+  release:
+    name: Build and publish SHA release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install xcaddy
+        run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
+
+      - name: Build Linux amd64 and arm64 Caddy binaries
         shell: bash
         run: |
-          cat >invalid-trigger.Caddyfile <<'EOF'
-          {
-            admin off
-            postgres {
-              dsn {$DATABASE_URL}
-            }
-          }
-          :8081 {
-            route {
-              @write path /write
-              handle @write {
-                sql {
-                  query "SELECT 1"
-                  trigger /missing
-                }
-              }
-              @events path /events
-              handle @events {
-                sql_sse {
-                  query "SELECT 1"
-                }
-              }
-            }
-          }
+          set -euo pipefail
+          mkdir -p dist
+
+          for arch in amd64 arm64; do
+            bundle="dist/caddy-reactive-sql_linux_${arch}"
+            mkdir -p "$bundle"
+
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 \
+              "$(go env GOPATH)/bin/xcaddy" build v2.10.2 \
+                --output "$bundle/caddy" \
+                --with github.com/docup1/caddy-reactive-sql/caddy \
+                --replace github.com/docup1/caddy-reactive-sql=.
+
+            cp LICENSE "$bundle/LICENSE"
+            cat > "$bundle/BUILDINFO.txt" <<EOF
+          version=sha-${GITHUB_SHA}
+          commit=${GITHUB_SHA}
+          caddy=v2.10.2
+          goos=linux
+          goarch=${arch}
           EOF
-          if ./caddy run --config invalid-trigger.Caddyfile --adapter caddyfile >invalid-trigger.log 2>&1; then
-            echo 'Caddy accepted an unknown SSE trigger'
-            exit 1
-          fi
-          cat invalid-trigger.log
-          grep -q '/missing' invalid-trigger.log
-          grep -Eiq 'trigger|SSE endpoint' invalid-trigger.log
-      - name: Start Caddy and check SQL and SSE
+
+            go version -m "$bundle/caddy" | awk '$1 == "build" && $2 == "GOOS=linux" { found = 1 } END { exit !found }'
+            go version -m "$bundle/caddy" | awk -v arch="GOARCH=${arch}" '$1 == "build" && $2 == arch { found = 1 } END { exit !found }'
+            tar -C "$bundle" \
+              -czf "dist/caddy-reactive-sql_linux_${arch}_sha-${GITHUB_SHA}.tar.gz" \
+              caddy BUILDINFO.txt LICENSE
+          done
+
+          (
+            cd dist
+            sha256sum caddy-reactive-sql_*.tar.gz > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          go run ./examples/migrate
-          ./caddy run --config examples/Caddyfile --adapter caddyfile >caddy.log 2>&1 &
-          caddy_pid=$!
-          cleanup() { kill "$caddy_pid" 2>/dev/null || true; wait "$caddy_pid" 2>/dev/null || true; }
-          trap cleanup EXIT
-          for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:8080/health/ready >/dev/null; then break; fi
-            sleep 0.5
-          done
-          if ! curl -fsS http://127.0.0.1:8080/health/ready; then
-            cat caddy.log
-            exit 1
-          fi
-          curl -fsS -X POST http://127.0.0.1:8080/api/counter -H 'content-type: application/json' --data '{"amount":2}' >mutation.json
-          curl -fsS http://127.0.0.1:8080/api/counter >counter.json
-          grep -q '"value":"2"' counter.json
-          curl -fsS http://127.0.0.1:8080/metrics >metrics.txt
-          grep -q 'caddy_reactive_sql_http_requests_total' metrics.txt
-          if curl -fsS -N --max-time 2 http://127.0.0.1:8080/api/counter/stream >stream.log; then
-            :
-          else
-            curl_status=$?
-            test "$curl_status" -eq 28
-          fi
-          grep -q '"value":"2"' stream.log
+          set -euo pipefail
+          tag="sha-${GITHUB_SHA}"
+          cat > dist/release-notes.md <<EOF
+          Automated Caddy build for commit ${GITHUB_SHA}.
+
+          Includes Linux amd64 and arm64 binaries. Verify downloads with SHA256SUMS.
+          EOF
+          gh release create "$tag" \
+            dist/caddy-reactive-sql_*.tar.gz \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Reactive SQL Gateway ${tag}" \
+            --latest \
+            --notes-file dist/release-notes.md

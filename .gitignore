@@ -1,4 +1,3 @@
 .DS_Store
-/caddy
-/caddy.exe
+/bin/
 /examples/migrations/*.down.sql

@@ -1,0 +1,133 @@
+{
+	reactive_sql {
+		database local {
+			driver sqlite
+			dsn {$SQLITE_DSN}
+			max_connections 1
+			busy_timeout 5s
+		}
+
+		model project_create {
+			field title text {
+				required
+				min_length 1
+				max_length 200
+			}
+			field owner_id text {
+				required
+				max_length 200
+			}
+		}
+		model project_row {
+			field id int64 {
+				required
+			}
+			field title text {
+				required
+			}
+			field owner_id text {
+				required
+			}
+		}
+		resource project {
+			key id int64
+		}
+		cache_store local_cache {
+			max_entries 1000
+			max_bytes 67108864
+		}
+	}
+}
+
+:8080 {
+	@live path /health/live
+	handle @live {
+		respond 204
+	}
+
+	@ready path /health/ready
+	handle @ready {
+		sql_health {
+			check readiness
+		}
+		respond 204
+	}
+
+	@create method POST path /api/projects
+	handle @create {
+		sql_input create_input {
+			model project_create
+			bind title body.project.title
+			bind owner_id {http.auth.user.id}
+		}
+		sql_transaction {
+			database local
+			timeout 5s
+			rollback_status 400
+			route {
+				sql_query created {
+					query "INSERT INTO projects(title, owner_id) VALUES (:title, :owner_id) RETURNING id, title, owner_id"
+					bind title input.create_input.title
+					bind owner_id input.create_input.owner_id
+					result row
+					model project_row
+					invalidate project id result.created.id
+				}
+				header Content-Type application/json
+				respond "{http.vars.sql.created.json}" 201
+			}
+		}
+	}
+
+	@stream path_regexp project_stream ^/api/projects/([0-9]+)/stream$
+	handle @stream {
+		sql_sse {
+			database local
+			resource project
+			key id {http.regexp.project_stream.1}
+			query "SELECT id, title, owner_id FROM projects WHERE id = :id"
+			bind id {http.regexp.project_stream.1} int64
+			model project_row
+			scope private
+			heartbeat 30s
+			debounce 100ms
+			max_duration 5m
+		}
+	}
+
+	@project path_regexp project_get ^/api/projects/([0-9]+)$
+	handle @project {
+		sql_cache {
+			store local_cache
+			database local
+			ttl 30s
+			key {http.regexp.project_get.1}
+			public true
+			resource project id {http.regexp.project_get.1}
+			etag strong
+			route {
+				sql_query project {
+					query "SELECT id, title, owner_id FROM projects WHERE id = :id"
+					bind id {http.regexp.project_get.1} int64
+					result row
+					model project_row
+				}
+				header Cache-Control "public, max-age=30"
+				header Content-Type application/json
+				respond "{http.vars.sql.project.json}"
+			}
+		}
+	}
+
+	@metrics path /metrics
+	handle @metrics {
+		metrics
+	}
+
+	handle_errors {
+		header Content-Type application/json
+		respond `{"error":{"code":"{http.vars.sql.error.code}","request_id":"{http.vars.sql.error.request_id}"}}` {err.status_code}
+	}
+
+	respond 404
+}
