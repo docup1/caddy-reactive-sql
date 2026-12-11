@@ -1,4 +1,4 @@
-package reactivesql
+package configfile
 
 import (
 	"fmt"
@@ -6,6 +6,7 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/docup1/caddy-reactive-sql/caddy/handlers"
 	"github.com/docup1/caddy-reactive-sql/internal/params"
 )
 
@@ -37,7 +38,7 @@ func parseSQLInput(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) 
 	if !h.NextArg() {
 		return nil, h.ArgErr()
 	}
-	handler := &SQLInputHandler{Name: h.Val()}
+	handler := &handlers.SQLInputHandler{Name: h.Val()}
 	if h.NextArg() {
 		return nil, h.ArgErr()
 	}
@@ -65,7 +66,7 @@ func parseSQLQuery(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) 
 	if !h.NextArg() {
 		return nil, h.ArgErr()
 	}
-	handler := &SQLQueryHandler{Name: h.Val()}
+	handler := &handlers.SQLQueryHandler{Name: h.Val()}
 	if h.NextArg() {
 		return nil, h.ArgErr()
 	}
@@ -136,7 +137,7 @@ func parseSQLQuery(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) 
 
 func parseSQLTransaction(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 	h.Next()
-	handler := &SQLTransactionHandler{Isolation: "read_committed", RollbackStatus: 400}
+	handler := &handlers.SQLTransactionHandler{Isolation: "read_committed", RollbackStatus: 400}
 	for h.NextBlock(0) {
 		switch h.Val() {
 		case "database":
@@ -195,7 +196,7 @@ func parseSQLTransaction(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, e
 
 func parseSQLSSE(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 	h.Next()
-	handler := &SQLSSEHandler{}
+	handler := &handlers.SQLSSEHandler{}
 	for h.NextBlock(0) {
 		switch h.Val() {
 		case "database":
@@ -292,7 +293,7 @@ func parseSQLSSE(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 
 func parseSQLCache(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 	h.Next()
-	handler := &SQLCacheHandler{}
+	handler := &handlers.SQLCacheHandler{}
 	for h.NextBlock(0) {
 		switch h.Val() {
 		case "database":
@@ -370,11 +371,11 @@ func parseModelBinding(d *caddyfile.Dispenser) (params.Binding, error) {
 	return binding, nil
 }
 
-func parseSQLBind(d *caddyfile.Dispenser) (SQLBind, error) {
+func parseSQLBind(d *caddyfile.Dispenser) (handlers.SQLBind, error) {
 	if !d.NextArg() {
-		return SQLBind{}, d.ArgErr()
+		return handlers.SQLBind{}, d.ArgErr()
 	}
-	bind := SQLBind{Name: d.Val()}
+	bind := handlers.SQLBind{Name: d.Val()}
 	if !d.NextArg() {
 		return bind, d.ArgErr()
 	}
@@ -388,22 +389,22 @@ func parseSQLBind(d *caddyfile.Dispenser) (SQLBind, error) {
 	return bind, nil
 }
 
-func parseSQLIdentifier(d *caddyfile.Dispenser) (SQLIdentifier, error) {
+func parseSQLIdentifier(d *caddyfile.Dispenser) (handlers.SQLIdentifier, error) {
 	args := d.RemainingArgs()
 	if len(args) < 3 {
-		return SQLIdentifier{}, d.ArgErr()
+		return handlers.SQLIdentifier{}, d.ArgErr()
 	}
-	identifier := SQLIdentifier{Name: args[0], Source: args[1], Allowed: append([]string(nil), args[2:]...)}
+	identifier := handlers.SQLIdentifier{Name: args[0], Source: args[1], Allowed: append([]string(nil), args[2:]...)}
 	consumeArgs(d, len(args))
 	return identifier, nil
 }
 
-func parseInvalidation(d *caddyfile.Dispenser) (InvalidationSpec, error) {
+func parseInvalidation(d *caddyfile.Dispenser) (handlers.InvalidationSpec, error) {
 	args := d.RemainingArgs()
 	if len(args) < 2 {
-		return InvalidationSpec{}, d.ArgErr()
+		return handlers.InvalidationSpec{}, d.ArgErr()
 	}
-	spec := InvalidationSpec{Resource: args[0]}
+	spec := handlers.InvalidationSpec{Resource: args[0]}
 	if args[1] == "all" {
 		if len(args) != 2 {
 			return spec, d.ArgErr()
@@ -449,4 +450,32 @@ func consumeArgs(d *caddyfile.Dispenser, count int) {
 	for i := 0; i < count; i++ {
 		d.NextArg()
 	}
+}
+
+func parseHealth(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
+	h.Next()
+	handler := &handlers.HealthHandler{Check: "readiness"}
+	for h.NextBlock(0) {
+		switch h.Val() {
+		case "check":
+			if !h.NextArg() {
+				return nil, h.ArgErr()
+			}
+			handler.Check = h.Val()
+			if h.NextArg() {
+				return nil, h.ArgErr()
+			}
+		case "database":
+			if !h.NextArg() {
+				return nil, h.ArgErr()
+			}
+			handler.Databases = append(handler.Databases, h.Val())
+			if h.NextArg() {
+				return nil, h.ArgErr()
+			}
+		default:
+			return nil, h.Errf("unrecognized sql_health option %q", h.Val())
+		}
+	}
+	return handler, handler.Validate()
 }

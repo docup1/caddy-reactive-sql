@@ -1,4 +1,4 @@
-package reactivesql
+package handlers
 
 import (
 	"errors"
@@ -6,14 +6,15 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 	"github.com/docup1/caddy-reactive-sql/internal/database"
 )
 
-func (a *App) validateRoutes() error {
-	if a.ctx.Context == nil {
+func ValidateRoutes(ctx caddy.Context, application runtime.Application) error {
+	if ctx.Context == nil {
 		return nil
 	}
-	raw, err := a.ctx.AppIfConfigured("http")
+	raw, err := ctx.AppIfConfigured("http")
 	if errors.Is(err, caddy.ErrNotConfigured) {
 		return nil
 	}
@@ -25,7 +26,7 @@ func (a *App) validateRoutes() error {
 		return fmt.Errorf("http app has unexpected type %T", raw)
 	}
 	for _, server := range httpApp.Servers {
-		if err := a.validateRouteList(server.Routes, "", ""); err != nil {
+		if err := validateRouteList(server.Routes, "", "", application); err != nil {
 			return err
 		}
 	}
@@ -34,7 +35,7 @@ func (a *App) validateRoutes() error {
 
 // validateRouteList checks only SQL execution context. Caddy retains ownership
 // of matcher, path, branch, and handler ordering semantics.
-func (a *App) validateRouteList(routes caddyhttp.RouteList, transactionDB, cacheDB string) error {
+func validateRouteList(routes caddyhttp.RouteList, transactionDB, cacheDB string, application runtime.Application) error {
 	for _, route := range routes {
 		for _, handler := range route.Handlers {
 			switch h := handler.(type) {
@@ -54,7 +55,7 @@ func (a *App) validateRouteList(routes caddyhttp.RouteList, transactionDB, cache
 				if databaseName == "" {
 					return fmt.Errorf("sql_query %q requires database outside sql_transaction and sql_cache", h.Name)
 				}
-				config, exists := a.Databases[databaseName]
+				config, exists := application.DatabaseConfig(databaseName)
 				if !exists {
 					return fmt.Errorf("sql_query %q references unknown database %q", h.Name, databaseName)
 				}
@@ -78,11 +79,11 @@ func (a *App) validateRouteList(routes caddyhttp.RouteList, transactionDB, cache
 				if cacheDB != "" {
 					return errors.New("sql_transaction cannot be nested in sql_cache")
 				}
-				if _, exists := a.Databases[h.Database]; !exists {
+				if _, exists := application.DatabaseConfig(h.Database); !exists {
 					return fmt.Errorf("sql_transaction references unknown database %q", h.Database)
 				}
 				if h.Route != nil {
-					if err := a.validateRouteList(h.Route.Routes, h.Database, ""); err != nil {
+					if err := validateRouteList(h.Route.Routes, h.Database, "", application); err != nil {
 						return err
 					}
 				}
@@ -91,7 +92,7 @@ func (a *App) validateRouteList(routes caddyhttp.RouteList, transactionDB, cache
 					return errors.New("sql_cache cannot run inside sql_transaction")
 				}
 				if h.Route != nil {
-					if err := a.validateRouteList(h.Route.Routes, "", h.database); err != nil {
+					if err := validateRouteList(h.Route.Routes, "", h.database, application); err != nil {
 						return err
 					}
 				}
@@ -102,11 +103,11 @@ func (a *App) validateRouteList(routes caddyhttp.RouteList, transactionDB, cache
 				if cacheDB != "" {
 					return errors.New("sql_sse cannot run inside sql_cache")
 				}
-				if _, exists := a.Databases[h.Database]; !exists {
+				if _, exists := application.DatabaseConfig(h.Database); !exists {
 					return fmt.Errorf("sql_sse references unknown database %q", h.Database)
 				}
 			case *caddyhttp.Subroute:
-				if err := a.validateRouteList(h.Routes, transactionDB, cacheDB); err != nil {
+				if err := validateRouteList(h.Routes, transactionDB, cacheDB, application); err != nil {
 					return err
 				}
 			}

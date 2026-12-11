@@ -1,4 +1,4 @@
-package reactivesql
+package handlers
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 	"github.com/docup1/caddy-reactive-sql/internal/executor"
 	"github.com/docup1/caddy-reactive-sql/internal/model"
 	"github.com/docup1/caddy-reactive-sql/internal/params"
@@ -20,12 +21,6 @@ type sqlInputValue struct {
 	Model  model.Model
 }
 
-type resourceInvalidation struct {
-	Resource string
-	All      bool
-	Keys     map[string]any
-}
-
 type sqlRequestState struct {
 	mu             sync.RWMutex
 	sources        *params.SourceContext
@@ -36,7 +31,7 @@ type sqlRequestState struct {
 	transactionDB  string
 	cacheDatabase  string
 	rollbackStatus int
-	invalidations  []resourceInvalidation
+	invalidations  []runtime.Invalidation
 	errorCode      string
 	errorRequestID string
 }

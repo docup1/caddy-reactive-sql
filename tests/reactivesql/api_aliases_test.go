@@ -1,6 +1,6 @@
 package reactivesql
 
-import gateway "github.com/docup1/caddy-reactive-sql"
+import gateway "github.com/docup1/caddy-reactive-sql/caddy"
 
 type App = gateway.App
 type CacheStoreDefinition = gateway.CacheStoreDefinition

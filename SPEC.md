@@ -22,6 +22,20 @@
 
 Новые директивы плагина не должны дублировать HTTP-механику из первой колонки Caddy. Caddy core не содержит общего handler-кэша для динамических SQL-ответов; `sql_cache` допустим только как ограниченный SQL-aware кэш с ресурсной инвалидацией.
 
+### Структура репозитория и Go-пакетов
+
+`go.mod`, `go.sum`, `README.md`, `SPEC.md` и `examples/` остаются в корне модуля; корень не содержит Go-файлов. Импортируемая точка входа плагина — `github.com/docup1/caddy-reactive-sql/caddy`.
+
+- `caddy/` содержит только регистрацию модулей Caddy и публичные алиасы типов.
+- `caddy/app/` отвечает за lifecycle именованных БД, модели, readiness и состояние приложения.
+- `caddy/configfile/` регистрирует и разбирает глобальную опцию `reactive_sql` и директивы HTTP handlers.
+- `caddy/handlers/` содержит SQL handlers и проверку их совместимости с route; handlers остаются одним Go-пакетом, поскольку используют общее состояние запроса и транзакции.
+- `caddy/runtime/` определяет общие интерфейсы и типы между app и handlers.
+- `internal/` содержит переиспользуемые SQL, model, execution, registry, cache и metrics пакеты.
+- `tests/` содержит все Go-тесты; тестовые файлы не размещаются рядом с production-кодом.
+
+Пользовательская сборка импортирует `github.com/docup1/caddy-reactive-sql/caddy` через `xcaddy --with`, а локальный модуль подключает через `--replace github.com/docup1/caddy-reactive-sql=.`. Результат сборки выводится в `bin/caddy`, чтобы исполняемый файл не конфликтовал с каталогом исходного пакета `caddy/`.
+
 ## 2. Пример конфигурации целиком
 
 Ниже — **нормативный целевой синтаксис**. Плагин регистрирует только `reactive_sql`, `sql_input`, `sql_query`, `sql_transaction`, `sql_sse`, `sql_cache` и `sql_health`. `respond`, `header`, `error`, `handle_errors`, `route`, `handle`, matchers и `metrics` — штатные возможности Caddy. Внешнее middleware должно установить `{http.auth.user.id}` до использования; в примере оно опущено. Схема и SQL-файлы создаются администратором до запуска.

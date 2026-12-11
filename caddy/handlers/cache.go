@@ -1,4 +1,4 @@
-package reactivesql
+package handlers
 
 import (
 	"crypto/sha256"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 	"github.com/docup1/caddy-reactive-sql/internal/model"
 	"github.com/docup1/caddy-reactive-sql/internal/params"
 	"github.com/docup1/caddy-reactive-sql/internal/sqlcache"
@@ -31,7 +32,7 @@ type SQLCacheHandler struct {
 	ResourceKeys []params.Binding    `json:"resource_keys,omitempty"`
 	ETag         string              `json:"etag,omitempty"`
 	Route        *caddyhttp.Subroute `json:"route"`
-	app          *App
+	app          runtime.Application
 	database     string
 	routeHandler caddyhttp.Handler
 }
@@ -41,10 +42,10 @@ func (SQLCacheHandler) CaddyModule() caddy.ModuleInfo {
 }
 
 func (h *SQLCacheHandler) Validate() error {
-	if !modelNamePattern.MatchString(h.Store) {
+	if !runtime.ValidName(h.Store) {
 		return errors.New("sql_cache requires a valid store name")
 	}
-	if h.Database != "" && !modelNamePattern.MatchString(h.Database) {
+	if h.Database != "" && !runtime.ValidName(h.Database) {
 		return errors.New("sql_cache has an invalid database name")
 	}
 	if h.TTL <= 0 {
@@ -70,7 +71,7 @@ func (h *SQLCacheHandler) Validate() error {
 		}
 	}
 	if h.Resource != "" {
-		if !modelNamePattern.MatchString(h.Resource) {
+		if !runtime.ValidName(h.Resource) {
 			return errors.New("sql_cache has an invalid resource name")
 		}
 		seen := map[string]bool{}
@@ -107,13 +108,13 @@ func (h *SQLCacheHandler) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("sql_cache references unknown cache store %q", h.Store)
 	}
 	if h.Database != "" {
-		if _, ok := app.Databases[h.Database]; !ok {
+		if _, ok := app.DatabaseConfig(h.Database); !ok {
 			return fmt.Errorf("sql_cache references unknown database %q", h.Database)
 		}
 		h.database = h.Database
 	}
 	if h.Resource != "" {
-		resource, ok := app.Resources[h.Resource]
+		resource, ok := app.Resource(h.Resource)
 		if !ok {
 			return fmt.Errorf("sql_cache references unknown resource %q", h.Resource)
 		}
@@ -241,7 +242,7 @@ func (h *SQLCacheHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 		}
 		identity["access"] = access
 	}
-	identity["site"] = normalizeResourceSite(r.Host)
+	identity["site"] = runtime.NormalizeResourceSite(r.Host)
 	identity["path"] = r.URL.Path
 	identity["query"] = r.URL.RawQuery
 	identity["headers"] = cacheVaryHeaders(r.Header)
@@ -256,7 +257,7 @@ func (h *SQLCacheHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 	var resourceTags []string
 	if h.Resource != "" {
 		keys := make(map[string]any, len(h.ResourceKeys))
-		resource, _ := h.app.Resources[h.Resource]
+		resource, _ := h.app.Resource(h.Resource)
 		for _, binding := range h.ResourceKeys {
 			value, found, resolveErr := state.sources.ResolveValue(r, binding.Source, requestPlaceholder(r))
 			definition, ok := resourceKey(resource, binding.Field)
@@ -271,21 +272,21 @@ func (h *SQLCacheHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 			}
 			keys[binding.Field] = value
 		}
-		fingerprint, fingerprintErr := h.app.resourceFingerprint(h.Resource, keys)
+		fingerprint, fingerprintErr := h.app.ResourceFingerprint(h.Resource, keys)
 		if fingerprintErr != nil {
 			setSQLError(r, state, "invalid_resource_key")
 			return caddyhttp.Error(http.StatusBadRequest, errors.New("invalid_resource_key"))
 		}
-		resourceTags = resourceCacheTags(h.Resource, h.database, normalizeResourceSite(r.Host), fingerprint)
+		resourceTags = resourceCacheTags(h.Resource, h.database, runtime.NormalizeResourceSite(r.Host), fingerprint)
 	}
 	store := h.app.CacheStore(h.Store)
 	snapshot := store.Snapshot(resourceTags)
 	cached, cacheHit := store.Get(cacheKey)
-	if h.app.metrics != nil {
+	if metrics := h.app.Metrics(); metrics != nil {
 		if cacheHit {
-			h.app.metrics.RecordCacheHit()
+			metrics.RecordCacheHit()
 		} else {
-			h.app.metrics.RecordCacheMiss()
+			metrics.RecordCacheMiss()
 		}
 	}
 	if cacheHit {
@@ -313,8 +314,8 @@ func (h *SQLCacheHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 			capture.header.Set("ETag", strongETag(capture.body))
 		}
 		_, evicted := store.PutWithEvictions(cacheKey, sqlcache.Value{Status: capture.status, Header: capture.header, Body: capture.body}, time.Duration(h.TTL), resourceTags, snapshot)
-		if h.app.metrics != nil {
-			h.app.metrics.RecordCacheEvictions(evicted)
+		if metrics := h.app.Metrics(); metrics != nil {
+			metrics.RecordCacheEvictions(evicted)
 		}
 	}
 	if h.ETag == "strong" && capture.status == http.StatusOK {
@@ -458,27 +459,31 @@ func resourceCacheTags(resource, database, site, fingerprint string) []string {
 	return []string{group + "\x00" + fingerprint, group}
 }
 
-func resourceKey(resource ResourceDefinition, name string) (ResourceKey, bool) {
+func resourceKey(resource runtime.ResourceDefinition, name string) (runtime.ResourceKey, bool) {
 	for _, key := range resource.Keys {
 		if key.Name == name {
 			return key, true
 		}
 	}
-	return ResourceKey{}, false
+	return runtime.ResourceKey{}, false
 }
 
 var cacheApps = struct {
 	sync.RWMutex
-	apps map[*App]struct{}
-}{apps: make(map[*App]struct{})}
+	apps map[runtime.Application]struct{}
+}{apps: make(map[runtime.Application]struct{})}
 
-func registerCacheApp(app *App) {
+func RegisterCacheApp(app runtime.Application) {
 	cacheApps.Lock()
 	cacheApps.apps[app] = struct{}{}
 	cacheApps.Unlock()
 }
-func unregisterCacheApp(app *App) { cacheApps.Lock(); delete(cacheApps.apps, app); cacheApps.Unlock() }
-func invalidateResourceCaches(resource, database, site, fingerprint string, all bool) {
+func UnregisterCacheApp(app runtime.Application) {
+	cacheApps.Lock()
+	delete(cacheApps.apps, app)
+	cacheApps.Unlock()
+}
+func InvalidateResourceCaches(resource, database, site, fingerprint string, all bool) {
 	tags := resourceCacheTags(resource, database, site, fingerprint)
 	if all {
 		tags = tags[1:]
@@ -486,17 +491,13 @@ func invalidateResourceCaches(resource, database, site, fingerprint string, all 
 		tags = tags[:1]
 	}
 	cacheApps.RLock()
-	apps := make([]*App, 0, len(cacheApps.apps))
+	apps := make([]runtime.Application, 0, len(cacheApps.apps))
 	for app := range cacheApps.apps {
 		apps = append(apps, app)
 	}
 	cacheApps.RUnlock()
 	for _, app := range apps {
-		for _, store := range app.caches {
-			for _, tag := range tags {
-				store.Invalidate(tag)
-			}
-		}
+		app.InvalidateCacheTags(tags)
 	}
 }
 

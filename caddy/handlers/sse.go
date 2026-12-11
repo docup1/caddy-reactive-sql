@@ -1,4 +1,4 @@
-package reactivesql
+package handlers
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 	"github.com/docup1/caddy-reactive-sql/internal/config"
 	"github.com/docup1/caddy-reactive-sql/internal/database"
 	"github.com/docup1/caddy-reactive-sql/internal/executor"
@@ -41,7 +42,7 @@ type SQLSSEHandler struct {
 	MaxGroups      int              `json:"max_groups,omitempty"`
 	WriteTimeout   caddy.Duration   `json:"write_timeout,omitempty"`
 	MaxDuration    *caddy.Duration  `json:"max_duration,omitempty"`
-	app            *App
+	app            runtime.Application
 	query          string
 	schema         *model.Model
 	logger         *zap.Logger
@@ -52,7 +53,7 @@ func (SQLSSEHandler) CaddyModule() caddy.ModuleInfo {
 }
 
 func (h *SQLSSEHandler) Validate() error {
-	if !modelNamePattern.MatchString(h.Database) || !modelNamePattern.MatchString(h.Resource) || !modelNamePattern.MatchString(h.Model) {
+	if !runtime.ValidName(h.Database) || !runtime.ValidName(h.Resource) || !runtime.ValidName(h.Model) {
 		return errors.New("sql_sse requires valid database, resource, and model names")
 	}
 	if (strings.TrimSpace(h.Query) == "") == (strings.TrimSpace(h.File) == "") {
@@ -118,10 +119,11 @@ func (h *SQLSSEHandler) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := app.Databases[h.Database]; !ok {
+	databaseConfig, ok := app.DatabaseConfig(h.Database)
+	if !ok {
 		return fmt.Errorf("sql_sse references unknown database %q", h.Database)
 	}
-	resource, ok := app.Resources[h.Resource]
+	resource, ok := app.Resource(h.Resource)
 	if !ok {
 		return fmt.Errorf("sql_sse references unknown resource %q", h.Resource)
 	}
@@ -167,7 +169,7 @@ func (h *SQLSSEHandler) Provision(ctx caddy.Context) error {
 	for _, bind := range h.Binds {
 		bindValues[bind.Name] = nil
 	}
-	if _, _, err := database.RewriteNamedParameters(compiledQuery, app.Databases[h.Database].Driver, bindValues); err != nil {
+	if _, _, err := database.RewriteNamedParameters(compiledQuery, databaseConfig.Driver, bindValues); err != nil {
 		return fmt.Errorf("sql_sse bind contract: %w", err)
 	}
 	h.app, h.query, h.schema = app, query, &schema
@@ -181,18 +183,18 @@ func (h *SQLSSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ cadd
 		setSQLError(r, state, "method_not_allowed")
 		return caddyhttp.Error(http.StatusMethodNotAllowed, errors.New("method_not_allowed"))
 	}
-	if h.app == nil || h.app.scheduler == nil || h.app.Database(h.Database) == nil {
+	if h.app == nil || h.app.Scheduler() == nil || h.app.Database(h.Database) == nil {
 		setSQLError(r, state, "database_unavailable")
 		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("database_unavailable"))
 	}
-	resource, ok := h.app.Resources[h.Resource]
+	resource, ok := h.app.Resource(h.Resource)
 	if !ok {
 		setSQLError(r, state, "resource_unavailable")
 		return caddyhttp.Error(http.StatusInternalServerError, errors.New("resource_unavailable"))
 	}
 	keyValues := make(map[string]any, len(h.Keys))
 	for _, binding := range h.Keys {
-		var definition *ResourceKey
+		var definition *runtime.ResourceKey
 		for index := range resource.Keys {
 			if resource.Keys[index].Name == binding.Field {
 				definition = &resource.Keys[index]
@@ -211,7 +213,7 @@ func (h *SQLSSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ cadd
 		}
 		keyValues[binding.Field] = value
 	}
-	path, unregister, err := h.app.registerResourceSubscription(h.Resource, h.Database, r, keyValues)
+	path, unregister, err := h.app.RegisterResourceSubscription(h.Resource, h.Database, r, keyValues)
 	if err != nil {
 		setSQLError(r, state, "invalid_resource_key")
 		return caddyhttp.Error(http.StatusBadRequest, errors.New("invalid_resource_key"))
@@ -236,7 +238,7 @@ func (h *SQLSSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ cadd
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		db := h.app.Database(h.Database)
-		config := h.app.Databases[h.Database]
+		config, _ := h.app.DatabaseConfig(h.Database)
 		readOnly := config.Driver == "postgres"
 		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: readOnly})
 		if err != nil {
@@ -264,7 +266,7 @@ func (h *SQLSSEHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ cadd
 		maxGroups = 500
 	}
 	limits := registry.EndpointLimits{MaxSubscribers: maxSubscribers, MaxGroups: maxGroups, Distinct: distinct, Debounce: time.Duration(h.Debounce), EndpointKey: fmt.Sprintf("sql-sse:%p", h)}
-	subscription, snapshot, err := h.app.scheduler.Subscribe(r.Context(), r.Host, path, h.scope(), groupArgs, refresh, limits)
+	subscription, snapshot, err := h.app.Scheduler().Subscribe(r.Context(), r.Host, path, h.scope(), groupArgs, refresh, limits)
 	if err != nil {
 		status, code := queryError(err)
 		setSQLError(r, state, code)
@@ -352,8 +354,8 @@ func (h *SQLSSEHandler) writeSSE(w http.ResponseWriter, flusher http.Flusher, ev
 	if writeSSE(w, flusher, Event{Kind: event.Kind, Data: event.Data}, h.writeTimeout()) {
 		return true
 	}
-	if h.app != nil && h.app.metrics != nil {
-		h.app.metrics.RecordSlowClient()
+	if h.app != nil && h.app.Metrics() != nil {
+		h.app.Metrics().RecordSlowClient()
 	}
 	return false
 }
@@ -362,8 +364,8 @@ func (h *SQLSSEHandler) writeHeartbeat(w http.ResponseWriter, flusher http.Flush
 	if writeHeartbeat(w, flusher, h.writeTimeout()) {
 		return true
 	}
-	if h.app != nil && h.app.metrics != nil {
-		h.app.metrics.RecordSlowClient()
+	if h.app != nil && h.app.Metrics() != nil {
+		h.app.Metrics().RecordSlowClient()
 	}
 	return false
 }

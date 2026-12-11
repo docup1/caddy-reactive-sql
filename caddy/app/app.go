@@ -1,15 +1,16 @@
-package reactivesql
+package app
 
 import (
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"regexp"
 	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/docup1/caddy-reactive-sql/caddy/handlers"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 	"github.com/docup1/caddy-reactive-sql/internal/database"
 	"github.com/docup1/caddy-reactive-sql/internal/model"
 	"github.com/docup1/caddy-reactive-sql/internal/observability"
@@ -17,13 +18,13 @@ import (
 	"github.com/docup1/caddy-reactive-sql/internal/sqlcache"
 )
 
-const appModuleID = "reactive_sql"
+const appModuleID = runtime.AppModuleID
 
 type App struct {
-	Databases   map[string]database.Config      `json:"databases"`
-	Models      map[string]model.Model          `json:"models,omitempty"`
-	Resources   map[string]ResourceDefinition   `json:"resources,omitempty"`
-	CacheStores map[string]CacheStoreDefinition `json:"cache_stores,omitempty"`
+	Databases   map[string]database.Config              `json:"databases"`
+	Models      map[string]model.Model                  `json:"models,omitempty"`
+	Resources   map[string]runtime.ResourceDefinition   `json:"resources,omitempty"`
+	CacheStores map[string]runtime.CacheStoreDefinition `json:"cache_stores,omitempty"`
 
 	databases map[string]*sql.DB
 	caches    map[string]*sqlcache.Store
@@ -33,24 +34,6 @@ type App struct {
 	ready     *atomic.Bool
 	stopped   *atomic.Bool
 }
-
-type ResourceDefinition struct {
-	Name string        `json:"-"`
-	Keys []ResourceKey `json:"keys"`
-}
-
-type ResourceKey struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-}
-
-type CacheStoreDefinition struct {
-	MaxEntries int    `json:"max_entries,omitempty"`
-	MaxBytes   int64  `json:"max_bytes,omitempty"`
-	Algorithm  string `json:"algorithm,omitempty"`
-}
-
-var modelNamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
 
 func (App) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{ID: appModuleID, New: func() caddy.Module { return new(App) }}
@@ -76,7 +59,7 @@ func (a *App) Validate() error {
 	}
 	for name, resource := range a.Resources {
 		resource.Name = name
-		if !modelNamePattern.MatchString(name) || len(resource.Keys) == 0 {
+		if !runtime.ValidName(name) || len(resource.Keys) == 0 {
 			return fmt.Errorf("resource %q must have a valid name and at least one key", name)
 		}
 		fields := make([]model.Field, 0, len(resource.Keys))
@@ -94,7 +77,7 @@ func (a *App) Validate() error {
 		a.Resources[name] = resource
 	}
 	for name, store := range a.CacheStores {
-		if !modelNamePattern.MatchString(name) {
+		if !runtime.ValidName(name) {
 			return fmt.Errorf("invalid cache store name %q", name)
 		}
 		if store.MaxEntries == 0 {
@@ -134,7 +117,7 @@ func (a *App) Provision(ctx caddy.Context) error {
 }
 
 func (a *App) Start() error {
-	if err := a.validateRoutes(); err != nil {
+	if err := handlers.ValidateRoutes(a.ctx, a); err != nil {
 		return err
 	}
 	a.databases = make(map[string]*sql.DB, len(a.Databases))
@@ -159,7 +142,7 @@ func (a *App) Start() error {
 	}
 	a.scheduler = registry.New(registry.Options{Workers: workers, Debounce: 100 * time.Millisecond})
 	processGenerations.Register(a.scheduler)
-	registerCacheApp(a)
+	handlers.RegisterCacheApp(a)
 	a.ready.Store(true)
 	return nil
 }
@@ -175,7 +158,7 @@ func (a *App) Stop() error {
 		processGenerations.Unregister(a.scheduler)
 		a.scheduler.Stop()
 	}
-	unregisterCacheApp(a)
+	handlers.UnregisterCacheApp(a)
 	for _, db := range a.databases {
 		_ = db.Close()
 	}
@@ -189,11 +172,30 @@ func (a *App) CacheStore(name string) *sqlcache.Store {
 	return a.caches[name]
 }
 
+func (a *App) InvalidateCacheTags(tags []string) {
+	if a == nil {
+		return
+	}
+	for _, store := range a.caches {
+		for _, tag := range tags {
+			store.Invalidate(tag)
+		}
+	}
+}
+
 func (a *App) Database(name string) *sql.DB {
 	if a == nil {
 		return nil
 	}
 	return a.databases[name]
+}
+
+func (a *App) DatabaseConfig(name string) (database.Config, bool) {
+	if a == nil {
+		return database.Config{}, false
+	}
+	config, ok := a.Databases[name]
+	return config, ok
 }
 
 func (a *App) Model(name string) (model.Model, bool) {
@@ -204,9 +206,15 @@ func (a *App) Model(name string) (model.Model, bool) {
 	return definition, ok
 }
 
-func (a *App) ping(ctx context.Context) error { return a.pingDatabases(ctx, nil) }
+func (a *App) Resource(name string) (runtime.ResourceDefinition, bool) {
+	if a == nil {
+		return runtime.ResourceDefinition{}, false
+	}
+	definition, ok := a.Resources[name]
+	return definition, ok
+}
 
-func (a *App) pingDatabases(ctx context.Context, names []string) error {
+func (a *App) PingDatabases(ctx context.Context, names []string) error {
 	if a == nil {
 		return errors.New("database app is unavailable")
 	}
@@ -255,6 +263,17 @@ func (a *App) schedulerSnapshot() registry.Stats {
 	return a.scheduler.Stats()
 }
 
-func (a *App) isReady() bool {
+func (a *App) Metrics() *observability.Metrics { return a.metrics }
+
+func (a *App) Scheduler() *registry.Scheduler {
+	if a == nil {
+		return nil
+	}
+	return a.scheduler
+}
+
+func (a *App) IsReady() bool {
 	return a.ready != nil && a.stopped != nil && a.ready.Load() && !a.stopped.Load()
 }
+
+var _ runtime.Application = (*App)(nil)

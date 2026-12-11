@@ -1,4 +1,4 @@
-package reactivesql
+package configfile
 
 import (
 	"encoding/json"
@@ -9,6 +9,8 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
+	appmodule "github.com/docup1/caddy-reactive-sql/caddy/app"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 	"github.com/docup1/caddy-reactive-sql/internal/database"
 	"github.com/docup1/caddy-reactive-sql/internal/model"
 )
@@ -19,7 +21,7 @@ func init() {
 
 func parseReactiveSQL(d *caddyfile.Dispenser, _ any) (any, error) {
 	d.Next()
-	app := &App{Databases: make(map[string]database.Config), Models: make(map[string]model.Model), Resources: make(map[string]ResourceDefinition), CacheStores: make(map[string]CacheStoreDefinition)}
+	app := &appmodule.App{Databases: make(map[string]database.Config), Models: make(map[string]model.Model), Resources: make(map[string]runtime.ResourceDefinition), CacheStores: make(map[string]runtime.CacheStoreDefinition)}
 	for d.NextBlock(0) {
 		switch d.Val() {
 		case "database":
@@ -93,7 +95,7 @@ func parseReactiveSQL(d *caddyfile.Dispenser, _ any) (any, error) {
 	if err := app.Validate(); err != nil {
 		return nil, d.Errf("invalid reactive_sql configuration: %v", err)
 	}
-	return httpcaddyfile.App{Name: appModuleID, Value: caddyconfig.JSON(app, nil)}, nil
+	return httpcaddyfile.App{Name: runtime.AppModuleID, Value: caddyconfig.JSON(app, nil)}, nil
 }
 
 func parseDatabaseDefinition(d *caddyfile.Dispenser, name string) (database.Config, error) {
@@ -258,14 +260,14 @@ func parseModelField(d *caddyfile.Dispenser) (model.Field, error) {
 	return field, nil
 }
 
-func parseResourceDefinition(d *caddyfile.Dispenser, name string) (ResourceDefinition, error) {
-	resource := ResourceDefinition{Name: name}
+func parseResourceDefinition(d *caddyfile.Dispenser, name string) (runtime.ResourceDefinition, error) {
+	resource := runtime.ResourceDefinition{Name: name}
 	level := d.Nesting()
 	for d.NextBlock(level) {
 		if d.Val() != "key" {
 			return resource, d.Errf("unrecognized resource option %q", d.Val())
 		}
-		var key ResourceKey
+		var key runtime.ResourceKey
 		if !d.NextArg() {
 			return resource, d.ArgErr()
 		}
@@ -282,8 +284,8 @@ func parseResourceDefinition(d *caddyfile.Dispenser, name string) (ResourceDefin
 	return resource, nil
 }
 
-func parseCacheStoreDefinition(d *caddyfile.Dispenser) (CacheStoreDefinition, error) {
-	var store CacheStoreDefinition
+func parseCacheStoreDefinition(d *caddyfile.Dispenser) (runtime.CacheStoreDefinition, error) {
+	var store runtime.CacheStoreDefinition
 	level := d.Nesting()
 	for d.NextBlock(level) {
 		switch d.Val() {

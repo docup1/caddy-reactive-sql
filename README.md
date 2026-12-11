@@ -11,6 +11,18 @@ The plugin supports named PostgreSQL and SQLite connections through one adapter 
 - Docker Compose for the PostgreSQL integration tests
 - `psql` and `sqlite3` for loading the example schemas
 
+## Code layout
+
+- `caddy/` is the public plugin entry point. Its root only registers modules and re-exports their public Caddy types.
+- `caddy/app/` owns database lifecycle and readiness.
+- `caddy/configfile/` parses the global `reactive_sql` block and SQL handler directives.
+- `caddy/handlers/` contains SQL middleware and route validation as one package because they share request and transaction state.
+- `caddy/runtime/` defines the contracts shared by the app and handlers.
+- `internal/` contains reusable database, model, execution, cache, registry, and metrics packages.
+- `tests/` contains every Go test.
+
+`README.md`, `SPEC.md`, and `examples/` stay at the module root. The root contains no Go source files.
+
 ## Run with PostgreSQL
 
 ```sh
@@ -18,8 +30,9 @@ docker compose up -d --wait
 docker compose exec -T postgres psql -U postgres -d reactive_sql_test < examples/schema.postgres.sql
 export DATABASE_URL='postgres://postgres:reactive-sql-test@127.0.0.1:54329/reactive_sql_test?sslmode=disable'
 go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
-xcaddy build v2.10.2 --with github.com/docup1/caddy-reactive-sql=.
-./caddy run --config examples/Caddyfile --adapter caddyfile
+mkdir -p bin
+xcaddy build v2.10.2 --output ./bin/caddy --with github.com/docup1/caddy-reactive-sql/caddy --replace github.com/docup1/caddy-reactive-sql=.
+./bin/caddy run --config examples/Caddyfile --adapter caddyfile
 ```
 
 The PostgreSQL example exposes `/health/live`, `/health/ready`, `POST /api/projects`, `GET /api/projects/{id}`, `GET /api/projects/{id}/stream`, and `/metrics`. The create route expects an upstream authentication handler to set `{http.auth.user.id}`.
@@ -30,7 +43,7 @@ The PostgreSQL example exposes `/health/live`, `/health/ready`, `POST /api/proje
 mkdir -p /tmp/reactive-sql
 sqlite3 /tmp/reactive-sql/projects.db < examples/schema.sqlite.sql
 export SQLITE_DSN='file:/tmp/reactive-sql/projects.db'
-./caddy run --config examples/Caddyfile.sqlite --adapter caddyfile
+./bin/caddy run --config examples/Caddyfile.sqlite --adapter caddyfile
 ```
 
 Both examples use the same result models and SQL statements. The schema files contain the small driver-specific difference needed for generated integer IDs.
@@ -123,7 +136,7 @@ Use Caddy `respond 204` for liveness. `sql_health { check readiness }` pings all
 Every module has a JSON representation. Generate the canonical JSON for the installed Caddy version with:
 
 ```sh
-./caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty
+./bin/caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty
 ```
 
 The resulting `apps.reactive_sql` object contains named databases, models, resources, and cache stores. HTTP modules use IDs `http.handlers.sql_input`, `http.handlers.sql_query`, `http.handlers.sql_transaction`, `http.handlers.sql_sse`, `http.handlers.sql_cache`, and `http.handlers.sql_health`. `caddy validate` provisions and validates the adapted JSON without starting the Caddy servers.
@@ -139,9 +152,10 @@ docker compose up -d --wait
 export TEST_DATABASE_URL='postgres://postgres:reactive-sql-test@127.0.0.1:54329/reactive_sql_test?sslmode=disable'
 go test -race -p 1 ./...
 go vet -p 1 ./...
-xcaddy build v2.10.2 --with github.com/docup1/caddy-reactive-sql=.
-./caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty
-./caddy validate --config examples/Caddyfile --adapter caddyfile
+mkdir -p bin
+xcaddy build v2.10.2 --output ./bin/caddy --with github.com/docup1/caddy-reactive-sql/caddy --replace github.com/docup1/caddy-reactive-sql=.
+./bin/caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty
+./bin/caddy validate --config examples/Caddyfile --adapter caddyfile
 ```
 
 SQLite unit and handler integration tests run without Docker. PostgreSQL adapter and result integration tests use `TEST_DATABASE_URL` and skip when it is unset.

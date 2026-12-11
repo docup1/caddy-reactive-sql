@@ -1,4 +1,4 @@
-package reactivesql
+package handlers
 
 import (
 	"context"
@@ -8,14 +8,14 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
-	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 )
 
 type HealthHandler struct {
 	Check     string   `json:"check,omitempty"`
 	Databases []string `json:"databases,omitempty"`
-	app       *App
+	app       runtime.Application
 }
 
 func (HealthHandler) CaddyModule() caddy.ModuleInfo {
@@ -27,7 +27,7 @@ func (h *HealthHandler) Validate() error {
 	}
 	seen := make(map[string]bool, len(h.Databases))
 	for _, name := range h.Databases {
-		if !modelNamePattern.MatchString(name) || seen[name] {
+		if !runtime.ValidName(name) || seen[name] {
 			return fmt.Errorf("sql_health has an invalid or duplicate database %q", name)
 		}
 		seen[name] = true
@@ -38,16 +38,16 @@ func (h *HealthHandler) Provision(ctx caddy.Context) error {
 	if err := h.Validate(); err != nil {
 		return err
 	}
-	mod, err := ctx.AppIfConfigured(appModuleID)
+	mod, err := ctx.AppIfConfigured(runtime.AppModuleID)
 	if err != nil {
 		return err
 	}
-	app, ok := mod.(*App)
+	app, ok := mod.(runtime.Application)
 	if !ok {
-		return fmt.Errorf("%s app has unexpected type %T", appModuleID, mod)
+		return fmt.Errorf("%s app has unexpected type %T", runtime.AppModuleID, mod)
 	}
 	for _, name := range h.Databases {
-		if _, ok := app.Databases[name]; !ok {
+		if _, ok := app.DatabaseConfig(name); !ok {
 			return fmt.Errorf("sql_health references unknown database %q", name)
 		}
 	}
@@ -55,13 +55,13 @@ func (h *HealthHandler) Provision(ctx caddy.Context) error {
 	return nil
 }
 func (h *HealthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	if h.app == nil || !h.app.isReady() {
+	if h.app == nil || !h.app.IsReady() {
 		setHealthError(r, "database_unavailable")
 		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("database_unavailable"))
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
-	if err := h.app.pingDatabases(ctx, h.Databases); err != nil {
+	if err := h.app.PingDatabases(ctx, h.Databases); err != nil {
 		setHealthError(r, "database_unavailable")
 		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("database_unavailable"))
 	}
@@ -74,33 +74,6 @@ func (h *HealthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next c
 func setHealthError(r *http.Request, code string) {
 	_, state := ensureSQLRequestState(r)
 	setSQLError(r, state, code)
-}
-func parseHealth(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
-	h.Next()
-	handler := &HealthHandler{Check: "readiness"}
-	for h.NextBlock(0) {
-		switch h.Val() {
-		case "check":
-			if !h.NextArg() {
-				return nil, h.ArgErr()
-			}
-			handler.Check = h.Val()
-			if h.NextArg() {
-				return nil, h.ArgErr()
-			}
-		case "database":
-			if !h.NextArg() {
-				return nil, h.ArgErr()
-			}
-			handler.Databases = append(handler.Databases, h.Val())
-			if h.NextArg() {
-				return nil, h.ArgErr()
-			}
-		default:
-			return nil, h.Errf("unrecognized sql_health option %q", h.Val())
-		}
-	}
-	return handler, handler.Validate()
 }
 
 var _ caddy.Validator = (*HealthHandler)(nil)

@@ -1,4 +1,4 @@
-package reactivesql
+package handlers
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 )
 
 const defaultTransactionResponseLimit = 4 << 20
@@ -25,7 +26,7 @@ type SQLTransactionHandler struct {
 	RollbackStatus   int                 `json:"rollback_status,omitempty"`
 	MaxResponseBytes int64               `json:"max_response_bytes,omitempty"`
 	Route            *caddyhttp.Subroute `json:"route"`
-	app              *App
+	app              runtime.Application
 	routeHandler     caddyhttp.Handler
 }
 
@@ -34,7 +35,7 @@ func (SQLTransactionHandler) CaddyModule() caddy.ModuleInfo {
 }
 
 func (h *SQLTransactionHandler) Validate() error {
-	if !modelNamePattern.MatchString(h.Database) {
+	if !runtime.ValidName(h.Database) {
 		return errors.New("sql_transaction requires a valid database name")
 	}
 	switch h.Isolation {
@@ -71,7 +72,7 @@ func (h *SQLTransactionHandler) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return err
 	}
-	dbConfig, ok := app.Databases[h.Database]
+	dbConfig, ok := app.DatabaseConfig(h.Database)
 	if !ok {
 		return fmt.Errorf("sql_transaction references unknown database %q", h.Database)
 	}
@@ -94,7 +95,7 @@ func (h *SQLTransactionHandler) Provision(ctx caddy.Context) error {
 	return nil
 }
 
-func validateTransactionRoute(routes caddyhttp.RouteList, databaseName string, app *App) error {
+func validateTransactionRoute(routes caddyhttp.RouteList, databaseName string, app runtime.Application) error {
 	for _, route := range routes {
 		for _, handler := range route.Handlers {
 			switch h := handler.(type) {
@@ -176,7 +177,7 @@ func (h *SQLTransactionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		err = h.Route.ServeHTTP(buffer, r, terminalHandler)
 	}
 	state.mu.Lock()
-	invalidations := append([]resourceInvalidation(nil), state.invalidations...)
+	invalidations := append([]runtime.Invalidation(nil), state.invalidations...)
 	state.transaction = nil
 	state.transactionDB = ""
 	state.invalidations = nil
@@ -212,11 +213,11 @@ func (h *SQLTransactionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 			invalidations[i].All = true
 			invalidations[i].Keys = nil
 		}
-		h.app.applyInvalidations(r, h.Database, invalidations)
+		h.app.ApplyInvalidations(r, h.Database, invalidations)
 		setSQLError(r, state, "commit_outcome_unknown")
 		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("commit_outcome_unknown"))
 	}
-	h.app.applyInvalidations(r, h.Database, invalidations)
+	h.app.ApplyInvalidations(r, h.Database, invalidations)
 	if buffer.status == 0 && len(buffer.body) == 0 {
 		copyHeaders(w.Header(), buffer.header)
 		if next != nil {

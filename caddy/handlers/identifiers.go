@@ -1,4 +1,4 @@
-package reactivesql
+package handlers
 
 import (
 	"errors"

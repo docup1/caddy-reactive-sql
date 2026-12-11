@@ -1,21 +1,21 @@
-package reactivesql
+package app
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
-	"strings"
 
+	"github.com/docup1/caddy-reactive-sql/caddy/handlers"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 	"github.com/docup1/caddy-reactive-sql/internal/model"
 	"github.com/docup1/caddy-reactive-sql/internal/registry"
 )
 
 var processResourceTopics = registry.NewResourceTopics()
 
-func (a *App) resourceFingerprint(resource string, keys map[string]any) (string, error) {
+func (a *App) ResourceFingerprint(resource string, keys map[string]any) (string, error) {
 	definition, ok := a.Resources[resource]
 	if !ok {
 		return "", errors.New("unknown SQL resource")
@@ -48,12 +48,12 @@ func (a *App) resourceFingerprint(resource string, keys map[string]any) (string,
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func (a *App) registerResourceSubscription(resource, database string, r *http.Request, keys map[string]any) (string, func(), error) {
-	fingerprint, err := a.resourceFingerprint(resource, keys)
+func (a *App) RegisterResourceSubscription(resource, database string, r *http.Request, keys map[string]any) (string, func(), error) {
+	fingerprint, err := a.ResourceFingerprint(resource, keys)
 	if err != nil {
 		return "", nil, err
 	}
-	site := normalizeResourceSite(r.Host)
+	site := runtime.NormalizeResourceSite(r.Host)
 	identity := resource + "\x00" + database + "\x00" + site + "\x00" + r.URL.Path + "\x00" + fingerprint
 	pathSum := sha256.Sum256([]byte(identity))
 	path := "/__reactive_sql/resource/" + hex.EncodeToString(pathSum[:])
@@ -61,18 +61,18 @@ func (a *App) registerResourceSubscription(resource, database string, r *http.Re
 	return path, processResourceTopics.Register(key, path), nil
 }
 
-func (a *App) applyInvalidations(r *http.Request, database string, invalidations []resourceInvalidation) {
+func (a *App) ApplyInvalidations(r *http.Request, database string, invalidations []runtime.Invalidation) {
 	if a == nil || r == nil {
 		return
 	}
-	site := normalizeResourceSite(r.Host)
+	site := runtime.NormalizeResourceSite(r.Host)
 	seen := make(map[string]bool, len(invalidations))
 	for _, invalidation := range invalidations {
 		key := registry.ResourceTopicKey{Resource: invalidation.Resource, Database: database, Site: site}
 		all := invalidation.All
 		fingerprint := ""
 		if !all {
-			resolved, err := a.resourceFingerprint(invalidation.Resource, invalidation.Keys)
+			resolved, err := a.ResourceFingerprint(invalidation.Resource, invalidation.Keys)
 			if err != nil {
 				all = true
 			} else {
@@ -89,23 +89,15 @@ func (a *App) applyInvalidations(r *http.Request, database string, invalidations
 		seen[identity] = true
 		key.Key = fingerprint
 		if all {
-			invalidateResourceCaches(invalidation.Resource, database, site, "", true)
+			handlers.InvalidateResourceCaches(invalidation.Resource, database, site, "", true)
 		} else {
-			invalidateResourceCaches(invalidation.Resource, database, site, fingerprint, false)
+			handlers.InvalidateResourceCaches(invalidation.Resource, database, site, fingerprint, false)
 		}
-		if a.metrics != nil {
-			a.metrics.RecordCacheInvalidation()
+		if metrics := a.Metrics(); metrics != nil {
+			metrics.RecordCacheInvalidation()
 		}
 		for _, path := range processResourceTopics.Paths(key, all) {
 			processGenerations.Trigger(r.Host, path)
 		}
 	}
-}
-
-func normalizeResourceSite(host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if parsed, _, err := net.SplitHostPort(host); err == nil {
-		host = parsed
-	}
-	return strings.TrimSuffix(host, ".")
 }

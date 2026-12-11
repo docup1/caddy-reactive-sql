@@ -1,4 +1,4 @@
-package reactivesql
+package handlers
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/docup1/caddy-reactive-sql/caddy/runtime"
 	"github.com/docup1/caddy-reactive-sql/internal/config"
 	"github.com/docup1/caddy-reactive-sql/internal/database"
 	"github.com/docup1/caddy-reactive-sql/internal/executor"
@@ -27,7 +28,7 @@ type SQLInputHandler struct {
 	Name  string           `json:"name"`
 	Model string           `json:"model"`
 	Binds []params.Binding `json:"bind,omitempty"`
-	app   *App
+	app   runtime.Application
 }
 
 func (SQLInputHandler) CaddyModule() caddy.ModuleInfo {
@@ -35,7 +36,7 @@ func (SQLInputHandler) CaddyModule() caddy.ModuleInfo {
 }
 
 func (h *SQLInputHandler) Validate() error {
-	if !modelNamePattern.MatchString(h.Name) || !modelNamePattern.MatchString(h.Model) {
+	if !runtime.ValidName(h.Name) || !runtime.ValidName(h.Model) {
 		return errors.New("sql_input requires valid name and model")
 	}
 	seen := make(map[string]bool, len(h.Binds))
@@ -135,7 +136,7 @@ type SQLQueryHandler struct {
 	Invalidate  []InvalidationSpec `json:"invalidate,omitempty"`
 	Timeout     caddy.Duration     `json:"timeout,omitempty"`
 	Retries     int                `json:"retries,omitempty"`
-	app         *App
+	app         runtime.Application
 	query       string
 	schema      *model.Model
 }
@@ -145,10 +146,10 @@ func (SQLQueryHandler) CaddyModule() caddy.ModuleInfo {
 }
 
 func (h *SQLQueryHandler) Validate() error {
-	if !modelNamePattern.MatchString(h.Name) {
+	if !runtime.ValidName(h.Name) {
 		return errors.New("sql_query requires a valid result name")
 	}
-	if h.Database != "" && !modelNamePattern.MatchString(h.Database) {
+	if h.Database != "" && !runtime.ValidName(h.Database) {
 		return errors.New("sql_query has an invalid database name")
 	}
 	if (strings.TrimSpace(h.Query) == "") == (strings.TrimSpace(h.File) == "") {
@@ -206,7 +207,7 @@ func (h *SQLQueryHandler) Provision(ctx caddy.Context) error {
 		return err
 	}
 	if h.Database != "" {
-		if _, ok := app.Databases[h.Database]; !ok {
+		if _, ok := app.DatabaseConfig(h.Database); !ok {
 			return fmt.Errorf("sql_query %q references unknown database %q", h.Name, h.Database)
 		}
 	}
@@ -245,7 +246,8 @@ func (h *SQLQueryHandler) Provision(ctx caddy.Context) error {
 	}
 	driver := "postgres"
 	if h.Database != "" {
-		driver = app.Databases[h.Database].Driver
+		databaseConfig, _ := app.DatabaseConfig(h.Database)
+		driver = databaseConfig.Driver
 	}
 	if _, _, err := database.RewriteNamedParameters(compiledQuery, driver, values); err != nil {
 		return fmt.Errorf("sql_query %q bind contract: %w", h.Name, err)
@@ -270,9 +272,9 @@ func (h *SQLQueryHandler) Provision(ctx caddy.Context) error {
 	return nil
 }
 
-func (h *SQLQueryHandler) validateInvalidations(app *App) error {
+func (h *SQLQueryHandler) validateInvalidations(app runtime.Application) error {
 	for _, invalidation := range h.Invalidate {
-		resource, ok := app.Resources[invalidation.Resource]
+		resource, ok := app.Resource(invalidation.Resource)
 		if !ok {
 			return fmt.Errorf("unknown resource %q", invalidation.Resource)
 		}
@@ -327,7 +329,7 @@ func (h *SQLQueryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 		databaseName = state.cacheDatabase
 		state.mu.RUnlock()
 	}
-	config, ok := h.app.Databases[databaseName]
+	config, ok := h.app.DatabaseConfig(databaseName)
 	db := h.app.Database(databaseName)
 	if !ok || db == nil {
 		setSQLError(r, state, "database_unavailable")
@@ -376,7 +378,7 @@ func (h *SQLQueryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 			return caddyhttp.Error(http.StatusInternalServerError, errors.New("invalid_model"))
 		}
 	}
-	var invals []resourceInvalidation
+	var invals []runtime.Invalidation
 	attempt := func() error {
 		runner := executor.Runner(db)
 		var tx *sql.Tx
@@ -419,10 +421,10 @@ func (h *SQLQueryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 					invals[i].All = true
 					invals[i].Keys = nil
 				}
-				h.app.applyInvalidations(r, databaseName, invals)
+				h.app.ApplyInvalidations(r, databaseName, invals)
 				return errCommitOutcomeUnknown
 			}
-			h.app.applyInvalidations(r, databaseName, invals)
+			h.app.ApplyInvalidations(r, databaseName, invals)
 		} else if len(invals) > 0 {
 			state.mu.Lock()
 			state.invalidations = append(state.invalidations, invals...)
@@ -433,8 +435,8 @@ func (h *SQLQueryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 	resetResult := func() { h.clearResult(r, state) }
 	if ownTransaction {
 		err = executor.RunWithRetries(ctx, h.Retries, attempt, resetResult, func() {
-			if h.app.metrics != nil {
-				h.app.metrics.RecordRetry()
+			if metrics := h.app.Metrics(); metrics != nil {
+				metrics.RecordRetry()
 			}
 		})
 	} else {
@@ -552,10 +554,10 @@ func deleteSQLVar(r *http.Request, name string) {
 	}
 }
 
-func (h *SQLQueryHandler) resolveInvalidations(r *http.Request, state *sqlRequestState) ([]resourceInvalidation, error) {
-	resolved := make([]resourceInvalidation, 0, len(h.Invalidate))
+func (h *SQLQueryHandler) resolveInvalidations(r *http.Request, state *sqlRequestState) ([]runtime.Invalidation, error) {
+	resolved := make([]runtime.Invalidation, 0, len(h.Invalidate))
 	for _, spec := range h.Invalidate {
-		invalidation := resourceInvalidation{Resource: spec.Resource, All: spec.All}
+		invalidation := runtime.Invalidation{Resource: spec.Resource, All: spec.All}
 		if !spec.All {
 			invalidation.Keys = make(map[string]any, len(spec.Keys))
 			for _, key := range spec.Keys {
@@ -571,14 +573,14 @@ func (h *SQLQueryHandler) resolveInvalidations(r *http.Request, state *sqlReques
 	return resolved, nil
 }
 
-func configuredApp(ctx caddy.Context) (*App, error) {
-	mod, err := ctx.AppIfConfigured(appModuleID)
+func configuredApp(ctx caddy.Context) (runtime.Application, error) {
+	mod, err := ctx.AppIfConfigured(runtime.AppModuleID)
 	if err != nil {
 		return nil, fmt.Errorf("handler requires the reactive_sql global option: %w", err)
 	}
-	app, ok := mod.(*App)
+	app, ok := mod.(runtime.Application)
 	if !ok {
-		return nil, fmt.Errorf("%s app has unexpected type %T", appModuleID, mod)
+		return nil, fmt.Errorf("%s app has unexpected type %T", runtime.AppModuleID, mod)
 	}
 	return app, nil
 }
