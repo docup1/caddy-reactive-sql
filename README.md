@@ -169,3 +169,7 @@ make validate
 `make test` builds and starts the root Compose stack, runs the Go suite with PostgreSQL integration coverage, runs `go vet`, and smoke-tests Caddy liveness, readiness, and a real SQL lookup through the full PostgreSQL example. It always stops the containers afterward and keeps the named database volume. `make validate` uses `xcaddy` to build `bin/caddy`, then adapts and validates both example Caddyfiles. Host ports can be changed with `POSTGRES_PORT` and `CADDY_PORT`, for example `make test CADDY_PORT=18080`.
 
 SQLite unit and handler integration tests run without Docker. PostgreSQL adapter and result integration tests use `TEST_DATABASE_URL` and skip when it is unset.
+
+## CI and releases
+
+GitHub Actions runs formatting checks and `make test` on pushes and pull requests. Every push to `main` publishes a release after that test job succeeds. Each release is tagged `sha-<full commit SHA>` and includes Caddy binaries built with this plugin for Linux amd64 and arm64, build information, and `SHA256SUMS`.
