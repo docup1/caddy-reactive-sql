@@ -447,12 +447,12 @@ func normalizePath(path string) string { return strings.ToLower(path) }
 func normalizeHost(host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if h, _, err := net.SplitHostPort(host); err == nil {
-		return h
+		return strings.TrimSuffix(h, ".")
 	}
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		return strings.Trim(host, "[]")
 	}
-	return host
+	return strings.TrimSuffix(host, ".")
 }
 func bytesEqual(a, b []byte) bool {
 	if len(a) != len(b) {

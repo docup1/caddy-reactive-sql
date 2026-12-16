@@ -84,6 +84,15 @@ type Result struct {
 }
 
 func Execute(ctx context.Context, runner Runner, driver, query string, bindings map[string]any, shape string, schema *model.Model) (Result, error) {
+	return execute(ctx, runner, driver, query, bindings, shape, schema, false)
+}
+
+// ExecuteStrictRows also checks the declared columns when the result is empty.
+func ExecuteStrictRows(ctx context.Context, runner Runner, driver, query string, schema *model.Model) (Result, error) {
+	return execute(ctx, runner, driver, query, nil, "rows", schema, true)
+}
+
+func execute(ctx context.Context, runner Runner, driver, query string, bindings map[string]any, shape string, schema *model.Model, strictColumns bool) (Result, error) {
 	var output Result
 	output.Shape = shape
 	if runner == nil {
@@ -143,6 +152,16 @@ func Execute(ctx context.Context, runner Runner, driver, query string, bindings 
 			return output, fmt.Errorf("%w: duplicate or empty column name", ErrContract)
 		}
 		seen[name] = true
+	}
+	if strictColumns && schema != nil {
+		if len(columns) != len(schema.Fields) {
+			return output, ErrContract
+		}
+		for _, field := range schema.Fields {
+			if !seen[field.Name] {
+				return output, ErrContract
+			}
+		}
 	}
 	typedRows := make([]map[string]any, 0)
 	wireRows := make([]map[string]any, 0)

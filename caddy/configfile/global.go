@@ -21,7 +21,7 @@ func init() {
 
 func parseReactiveSQL(d *caddyfile.Dispenser, _ any) (any, error) {
 	d.Next()
-	app := &appmodule.App{Databases: make(map[string]database.Config), Models: make(map[string]model.Model), Resources: make(map[string]runtime.ResourceDefinition), CacheStores: make(map[string]runtime.CacheStoreDefinition)}
+	app := &appmodule.App{Databases: make(map[string]database.Config), Models: make(map[string]model.Model), Resources: make(map[string]runtime.ResourceDefinition), CacheStores: make(map[string]runtime.CacheStoreDefinition), Jobs: make(map[string]runtime.JobDefinition)}
 	for d.NextBlock(0) {
 		switch d.Val() {
 		case "database":
@@ -72,6 +72,22 @@ func parseReactiveSQL(d *caddyfile.Dispenser, _ any) (any, error) {
 				return nil, err
 			}
 			app.Resources[name] = resource
+		case "job":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			name := d.Val()
+			if d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			if _, exists := app.Jobs[name]; exists {
+				return nil, d.Errf("duplicate job %q", name)
+			}
+			job, err := parseJobDefinition(d)
+			if err != nil {
+				return nil, err
+			}
+			app.Jobs[name] = job
 		case "cache_store":
 			if !d.NextArg() {
 				return nil, d.ArgErr()
@@ -392,3 +408,76 @@ func parseDurationArg(d *caddyfile.Dispenser) (time.Duration, error) {
 func caddyDuration(d time.Duration) caddy.Duration { return caddy.Duration(d) }
 
 func durationPointer(d time.Duration) *caddy.Duration { value := caddyDuration(d); return &value }
+
+func parseJobDefinition(d *caddyfile.Dispenser) (runtime.JobDefinition, error) {
+	var job runtime.JobDefinition
+	seen := make(map[string]bool)
+	level := d.Nesting()
+	for d.NextBlock(level) {
+		option := d.Val()
+		if option != "invalidate" && seen[option] {
+			return job, d.Errf("duplicate job option %q", option)
+		}
+		seen[option] = true
+		switch option {
+		case "database", "query":
+			if !d.NextArg() {
+				return job, d.ArgErr()
+			}
+			value := d.Val()
+			if d.NextArg() {
+				return job, d.ArgErr()
+			}
+			if option == "database" {
+				job.Database = value
+			} else {
+				job.Query = value
+			}
+		case "interval", "timeout":
+			value, err := parseDurationArg(d)
+			if err != nil {
+				return job, err
+			}
+			if option == "interval" {
+				job.Interval = caddy.Duration(value)
+			} else {
+				job.Timeout = caddy.Duration(value)
+			}
+		case "invalidate":
+			if !d.NextArg() {
+				return job, d.ArgErr()
+			}
+			spec := runtime.JobInvalidation{Resource: d.Val(), Keys: make(map[string]string)}
+			if d.NextArg() {
+				key := d.Val()
+				if d.NextArg() {
+					return job, d.ArgErr()
+				}
+				spec.Keys[key] = key
+			} else {
+				nested := d.Nesting()
+				for d.NextBlock(nested) {
+					if d.Val() != "key" || !d.NextArg() {
+						return job, d.ArgErr()
+					}
+					key := d.Val()
+					if !d.NextArg() {
+						return job, d.ArgErr()
+					}
+					column := d.Val()
+					if d.NextArg() {
+						return job, d.ArgErr()
+					}
+					if _, exists := spec.Keys[key]; exists {
+						return job, d.Errf("duplicate resource key %q", key)
+					}
+					spec.Keys[key] = column
+				}
+			}
+			job.Invalidate = append(job.Invalidate, spec)
+		default:
+			return job, d.Errf("unrecognized job option %q", option)
+		}
+	}
+	return job, nil
+}

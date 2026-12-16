@@ -25,10 +25,12 @@ type App struct {
 	Models      map[string]model.Model                  `json:"models,omitempty"`
 	Resources   map[string]runtime.ResourceDefinition   `json:"resources,omitempty"`
 	CacheStores map[string]runtime.CacheStoreDefinition `json:"cache_stores,omitempty"`
+	Jobs        map[string]runtime.JobDefinition        `json:"jobs,omitempty"`
 
 	databases map[string]*sql.DB
 	caches    map[string]*sqlcache.Store
 	scheduler *registry.Scheduler
+	jobs      *jobWorkers
 	ctx       caddy.Context
 	metrics   *observability.Metrics
 	ready     *atomic.Bool
@@ -94,7 +96,7 @@ func (a *App) Validate() error {
 		}
 		a.CacheStores[name] = store
 	}
-	return nil
+	return a.validateJobs()
 }
 
 func (a *App) Provision(ctx caddy.Context) error {
@@ -144,6 +146,7 @@ func (a *App) Start() error {
 	processGenerations.Register(a.scheduler)
 	handlers.RegisterCacheApp(a)
 	a.ready.Store(true)
+	a.startJobs()
 	return nil
 }
 
@@ -154,6 +157,7 @@ func (a *App) Stop() error {
 	if a.stopped != nil {
 		a.stopped.Store(true)
 	}
+	a.stopJobs()
 	if a.scheduler != nil {
 		processGenerations.Unregister(a.scheduler)
 		a.scheduler.Stop()

@@ -8,6 +8,8 @@ import (
 )
 
 type App = appmodule.App
+type JobDefinition = runtime.JobDefinition
+type JobInvalidation = runtime.JobInvalidation
 type CacheStoreDefinition = runtime.CacheStoreDefinition
 type HealthHandler = handlers.HealthHandler
 type InvalidationSpec = handlers.InvalidationSpec

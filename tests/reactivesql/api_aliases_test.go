@@ -15,3 +15,6 @@ type SQLInputHandler = gateway.SQLInputHandler
 type SQLQueryHandler = gateway.SQLQueryHandler
 type SQLSSEHandler = gateway.SQLSSEHandler
 type SQLTransactionHandler = gateway.SQLTransactionHandler
+
+type JobDefinition = gateway.JobDefinition
+type JobInvalidation = gateway.JobInvalidation

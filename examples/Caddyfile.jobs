@@ -1,0 +1,46 @@
+{
+ reactive_sql {
+  database primary {
+   driver postgres
+   dsn {$DATABASE_URL}
+  }
+  model game_row {
+   field id int64 {
+    required
+   }
+   field state text {
+    required
+   }
+  }
+  resource game {
+   key id int64
+  }
+  job game_expiry {
+   database primary
+   interval 5s
+   timeout 4s
+   query "WITH due AS (SELECT id FROM demo_games WHERE state = 'active' AND deadline_at <= CURRENT_TIMESTAMP ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED) UPDATE demo_games AS g SET state = 'expired' FROM due WHERE g.id = due.id RETURNING g.id"
+   invalidate game id
+  }
+ }
+}
+
+:8080 {
+ @stream path_regexp game_stream ^/games/([0-9]+)/stream$
+ handle @stream {
+  sql_sse {
+   database primary
+   resource game
+   key id {http.regexp.game_stream.1}
+   query "SELECT id, state FROM demo_games WHERE id = :id"
+   bind id {http.regexp.game_stream.1} int64
+   model game_row
+   scope private
+   debounce 100ms
+  }
+ }
+ handle /metrics {
+  metrics
+ }
+ respond 404
+}

@@ -131,6 +131,115 @@ sql_query list {
 
 An individual `sql_query` outside a transaction commits its short transaction before it invokes the next handler. A later Caddy error cannot roll back that committed query. Unknown commit outcomes are never retried and trigger conservative resource invalidation.
 
+## Background SQL jobs
+
+Declare jobs in the global block. Each job runs static SQL in a transaction and
+invalidates the resource keys returned by the statement after commit.
+
+```caddyfile
+job game_timeouts {
+    database primary
+    interval 5s
+    timeout 4s
+    query "SELECT game_id AS id FROM process_due_timeouts()"
+    invalidate game id
+}
+```
+
+`invalidate game id` maps resource key `id` to result column `id`. For a
+composite key or a different column name, use a block.
+
+```caddyfile
+invalidate game {
+    key tenant_id tenant_id
+    key id game_id
+}
+```
+
+A job can declare multiple distinct resources. Return exactly the mapped
+columns, with non-null values convertible to their declared resource types.
+The same configuration is available in JSON under `apps.reactive_sql.jobs`.
+
+```json
+{
+  "jobs": {
+    "game_timeouts": {
+      "database": "primary",
+      "interval": "5s",
+      "timeout": "4s",
+      "query": "SELECT game_id AS id FROM process_due_timeouts()",
+      "invalidate": [{"resource": "game", "keys": {"id": "id"}}]
+    }
+  }
+}
+```
+
+The first run occurs after the interval. Each subsequent interval starts after
+the previous run completes. The default timeout is 5 seconds. Failed runs
+are retried on the next interval. An uncertain commit invalidates all keys of
+the configured resources and suspends the job until reload. Check the database
+before resuming it.
+
+Background invalidation covers all hosts for the configured database and
+resource in this Caddy process. Private SSE subscriptions remain separate.
+Multiple Caddy instances need database-level coordination for the SQL and an
+external event delivery mechanism to refresh other instances' SSE and caches.
+Each instance otherwise runs its own jobs.
+
+### PostgreSQL example
+
+See [Caddyfile.jobs](examples/Caddyfile.jobs) and
+[schema.jobs.postgres.sql](examples/schema.jobs.postgres.sql). Load the schema
+into a disposable PostgreSQL database, set `DATABASE_URL`, then run
+
+```sh
+./bin/caddy run --config examples/Caddyfile.jobs --adapter caddyfile
+curl -N http://localhost:8080/games/1/stream
+```
+
+The example locks up to 100 due rows with `FOR UPDATE SKIP LOCKED`, updates
+them, and returns their IDs. The connected stream receives the committed
+snapshot when its game expires.
+
+### Migrating an external scheduler
+
+1. Move the scheduler's SQL into a job and map its returned IDs.
+2. Verify transaction behavior, locking, timeouts, SSE, and cache invalidation
+   against a test database.
+3. Stop the external scheduler before enabling the Caddy job. Monitor job
+   errors and last success after reload.
+4. Remove the old scheduler container and internal HTTP trigger once verified.
+
+### Edin Game SQL example
+
+Assuming a table `games` with `id`, `status`, and `turn_deadline_at`,
+and a database-local, volatile `api_process_game_timeouts(bigint)` function
+that returns 1 only when it changes the game, use this statement with a
+5-second interval.
+
+```sql
+WITH due AS MATERIALIZED (
+    SELECT g.id
+    FROM games AS g
+    WHERE g.status = 'active'
+      AND g.turn_deadline_at <= CURRENT_TIMESTAMP
+    ORDER BY g.id
+    LIMIT 100
+    FOR UPDATE OF g SKIP LOCKED
+), processed AS MATERIALIZED (
+    SELECT id, api_process_game_timeouts(id) AS changed
+    FROM due
+)
+SELECT id FROM processed WHERE changed = 1;
+```
+
+Adapt the table, status and deadline predicates to the actual schema. The
+materialized result evaluates the function once per selected game. The row
+locks coordinate concurrent workers while the transaction is open. Verify
+that the function uses compatible locking and that any external side effects
+are independently idempotent. After migration, the application can remove
+`game-turn-scheduler` and `POST /internal/game-timeouts/{id}`.
+
 ## SSE and resources
 
 `sql_sse` uses Caddy matchers such as `path_regexp`; capture placeholders like `{http.regexp.project_stream.1}` can supply resource keys and SQL binds. Every connection gets a full JSON snapshot. `private` scope is the default; `shared` scope only groups clients whose typed resource key and SQL inputs match. A committed query declaring `invalidate` refreshes only the matching resource groups. SSE is process-local, uses short read transactions, and sends a fresh snapshot after reconnect.
@@ -153,7 +262,7 @@ Every module has a JSON representation. Generate the canonical JSON for the inst
 ./bin/caddy adapt --config examples/Caddyfile --adapter caddyfile --pretty
 ```
 
-The resulting `apps.reactive_sql` object contains named databases, models, resources, and cache stores. HTTP modules use IDs `http.handlers.sql_input`, `http.handlers.sql_query`, `http.handlers.sql_transaction`, `http.handlers.sql_sse`, `http.handlers.sql_cache`, and `http.handlers.sql_health`. `caddy validate` provisions and validates the adapted JSON without starting the Caddy servers.
+The resulting `apps.reactive_sql` object contains named databases, models, resources, cache stores, and jobs. HTTP modules use IDs `http.handlers.sql_input`, `http.handlers.sql_query`, `http.handlers.sql_transaction`, `http.handlers.sql_sse`, `http.handlers.sql_cache`, and `http.handlers.sql_health`. `caddy validate` provisions and validates the adapted JSON without starting the Caddy servers.
 
 ## AI agent skill
 

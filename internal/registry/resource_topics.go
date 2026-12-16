@@ -76,3 +76,26 @@ func (topics *ResourceTopics) Paths(key ResourceTopicKey, all bool) []string {
 	sort.Strings(out)
 	return out
 }
+
+// ResourceDestination identifies a registered SSE endpoint across sites.
+type ResourceDestination struct {
+	Site string
+	Path string
+}
+
+// Destinations returns matching endpoints across every site for this resource
+// and database. Each endpoint still retains its own subscription scope.
+func (topics *ResourceTopics) Destinations(key ResourceTopicKey, all bool) []ResourceDestination {
+	topics.mu.RLock()
+	defer topics.mu.RUnlock()
+	destinations := make([]ResourceDestination, 0)
+	for candidate, paths := range topics.groups {
+		if candidate.Resource != key.Resource || candidate.Database != key.Database || (!all && candidate.Key != key.Key) {
+			continue
+		}
+		for path := range paths {
+			destinations = append(destinations, ResourceDestination{Site: candidate.Site, Path: path})
+		}
+	}
+	return destinations
+}

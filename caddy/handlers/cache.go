@@ -456,7 +456,8 @@ func cacheVaryHeaders(header http.Header) http.Header {
 
 func resourceCacheTags(resource, database, site, fingerprint string) []string {
 	group := "resource:" + resource + "\x00" + database + "\x00" + site
-	return []string{group + "\x00" + fingerprint, group}
+	global := "resource-all-sites:" + resource + "\x00" + database
+	return []string{group + "\x00" + fingerprint, group, global + "\x00" + fingerprint, global}
 }
 
 func resourceKey(resource runtime.ResourceDefinition, name string) (runtime.ResourceKey, bool) {
@@ -486,10 +487,23 @@ func UnregisterCacheApp(app runtime.Application) {
 func InvalidateResourceCaches(resource, database, site, fingerprint string, all bool) {
 	tags := resourceCacheTags(resource, database, site, fingerprint)
 	if all {
-		tags = tags[1:]
+		tags = tags[1:2]
 	} else {
 		tags = tags[:1]
 	}
+	invalidateCacheTags(tags)
+}
+
+func InvalidateResourceCachesAllSites(resource, database, fingerprint string, all bool) {
+	global := "resource-all-sites:" + resource + "\x00" + database
+	tag := global
+	if !all {
+		tag += "\x00" + fingerprint
+	}
+	invalidateCacheTags([]string{tag})
+}
+
+func invalidateCacheTags(tags []string) {
 	cacheApps.RLock()
 	apps := make([]runtime.Application, 0, len(cacheApps.apps))
 	for app := range cacheApps.apps {
